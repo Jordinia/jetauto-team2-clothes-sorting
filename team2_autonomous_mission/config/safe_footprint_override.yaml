@@ -1,0 +1,23 @@
+# Team 2 safe chassis polygon & TEB overrides for Hiwonder JetAuto Pro (~34 x 26 cm).
+# Overrides vendor defaults (robot_radius: 0.05 m, TEB point / min_obstacle_dist: 0.13 m).
+global_costmap:
+  footprint: [[-0.18, -0.14], [-0.18, 0.14], [0.18, 0.14], [0.18, -0.14]]
+  inflation_layer:
+    inflation_radius: 0.30
+
+local_costmap:
+  footprint: [[-0.18, -0.14], [-0.18, 0.14], [0.18, 0.14], [0.18, -0.14]]
+  inflation_layer:
+    inflation_radius: 0.30
+
+TebLocalPlannerROS:
+  footprint_model:
+    type: "polygon"
+    vertices: [[-0.18, -0.14], [-0.18, 0.14], [0.18, 0.14], [0.18, -0.14]]
+  min_obstacle_dist: 0.18
+  max_vel_x: 0.16
+  max_vel_x_backwards: 0.06
+  max_vel_theta: 0.30
+  weight_kinematics_forward_drive: 25.0
+  xy_goal_tolerance: 0.15
+  yaw_goal_tolerance: 0.60

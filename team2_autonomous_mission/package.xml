@@ -1,0 +1,22 @@
+<package format="2">
+  <name>team2_autonomous_mission</name>
+  <version>0.1.0</version>
+  <description>Team 2 integrated SLAM exploration, waypoint patrol, and garment pick for JetAuto Pro</description>
+  <maintainer email="team2@ntu.edu.tw">Team 2 Robotics</maintainer>
+  <license>MIT</license>
+  <buildtool_depend>catkin</buildtool_depend>
+  <exec_depend>rospy</exec_depend>
+  <exec_depend>actionlib</exec_depend>
+  <exec_depend>move_base_msgs</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+  <exec_depend>map_server</exec_depend>
+  <exec_depend>jetauto_slam</exec_depend>
+  <exec_depend>jetauto_navigation</exec_depend>
+  <exec_depend>explore_lite</exec_depend>
+  <exec_depend>hiwonder_servo_msgs</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-scipy</exec_depend>
+</package>

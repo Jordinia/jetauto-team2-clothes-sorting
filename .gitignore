@@ -1,0 +1,14 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Raw lab phone photos & duplicate exports (34.8 MB)
+Photos/
+
+# Editor & OS metadata
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+desktop.ini

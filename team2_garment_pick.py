@@ -1,0 +1,722 @@
+#!/usr/bin/env python3
+# encoding: utf-8
+"""
+Team 2 Autonomous Garment Approach, Grab, and Lift Controller for Hiwonder JetAuto Pro.
+
+Self-contained ROS 1 (Python 3) node that replaces the monkey-patched factory
+`automatic_pick.py` handoff with:
+  1. Calibrated floor-skimming pickup poses (z=3.0 cm default) and integer-second
+     servo durations (>= 1 s) so `hiwonder_servo_io.py` never truncates to 0 ms.
+  2. Startup-frozen wrist floor LAB calibration so close garments filling the
+     bottom/side border still segment reliably.
+  3. Top-border wrist rejection (y <= 5 px or cy < 70 px) to prevent premature
+     handoff on distant objects.
+  4. Stiction-aware wrist visual approach (min 0.06 m/s linear, 0.18 rad/s turn)
+     with configurable settle box (--tol-x 28, --tol-y 24) and lost-target
+     search recovery.
+  5. Obstacle pause using Orbbec depth >= 680 mm (outside Astra's 600 mm blind
+     zone) plus optional /scan front-sector laser guard when LiDAR is active.
+
+Live view: http://<robot-ip>:8080/stream_viewer?topic=/team2_garment_pick/image_result
+Stop: Ctrl+C or any wheel/arm command from another ROS node (human takeover).
+"""
+
+import argparse
+import math
+import signal
+import sys
+import time
+
+import cv2
+import numpy as np
+
+# ---------------- hardware limits & calibrated arm poses ----------------
+GRIPPER_MIN = 200
+GRIPPER_MAX = 700
+SERVO_MIN = 0
+SERVO_MAX = 1000
+
+J1_CENTER = 500
+J1_RIGHT = 150  # Light / White basket
+J1_LEFT = 850   # Dark / Colored basket
+
+POSE_OBSERVE = {2: 700, 3: 15, 4: 215, 5: 500}
+
+PICK_POSES = {
+    "far": {2: 173, 3: 307, 4: 395, 5: 500},      # x=0.320m, z=0.030m (floor-skimming cloth reach)
+    "close": {2: 228, 3: 289, 4: 273, 5: 500},    # x=0.264m, z=0.055m (factory block height)
+    "max-far": {2: 133, 3: 322, 4: 482, 5: 500},  # x=0.350m, z=0.025m (max floor reach)
+}
+
+DEFAULT_STOP_PIXELS = {
+    "far": (333, 310),
+    "close": (333, 387),
+    "max-far": (333, 270),
+}
+
+CARRY_POSES = {
+    "high": {2: 375, 3: 435, 4: 575, 5: 500},     # z=0.583m high & forward carry
+    "compact": {2: 700, 3: 15, 4: 290, 5: 500},   # Compact folded pose (wider ID4=290)
+}
+
+# ---------------- vision & control tuning ----------------
+DARK_DL = -48
+DARK_MAX_L = 65
+LIGHT_DL = 38
+EDGE_MIN = 45
+DARK_EDGE_MIN = 32
+COLOR_DC = 24
+
+ORB_K = (543.42, 543.42, 315.35, 240.66)        # /depth_cam/rgb/camera_info fx, fy, cx, cy
+ORB_DEPTH_K = (577.24, 577.24, 315.21, 236.74)  # /depth_cam/depth/camera_info
+ORB_HEIGHT = 0.437      # base_footprint -> depth_cam_color_optical_frame height (m)
+ORB_X = -0.131          # camera sits behind robot center (m)
+ORB_SEARCH_TOP = 320
+ORB_FLOOR_ROWS = (380, 445)
+ORB_ROBOT_BOX = (290, 445, 410, 480)
+MAX_GARMENT_HEIGHT = 0.12
+MAX_SEARCH_AHEAD_M = 2.4
+WRIST_MIN_Y = 70
+
+NEAR_MM = 680           # outside Orbbec Astra Pro Plus 600 mm minimum depth range
+NEAR_PIXELS = 400
+SCAN_MIN_M = 0.12
+SCAN_MAX_M = 0.32
+SCAN_HITS = 5
+SCAN_STALE_S = 2.0
+
+TURN_FIRST = math.radians(9)
+DRIVE_SPEED = 0.10
+BLIND_SPEED = 0.08
+BLIND_S = 8.0
+WRIST_HITS = 3
+SETTLE_HITS = 4
+WRIST_LOST_LIMIT = 15
+SEARCH_TIMEOUT_S = 90.0
+GRAB_TIMEOUT_S = 60.0
+
+ORB_RGB = "/depth_cam/rgb/image_raw"
+ORB_DEPTH = "/depth_cam/depth/image_raw"
+WRIST = "/usb_cam/image_raw"
+SCAN_TOPIC = "/scan"
+
+
+def clamp(val, lo, hi):
+    return max(lo, min(hi, int(round(val))))
+
+
+def _depth_maps(w=640, h=480):
+    """Map Orbbec RGB pixels into Orbbec depth pixels (small baseline ignored)."""
+    fx, fy, cx, cy = ORB_K
+    dfx, dfy, dcx, dcy = ORB_DEPTH_K
+    u, v = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    return (u - cx) * dfx / fx + dcx, (v - cy) * dfy / fy + dcy
+
+
+_MAPS = _depth_maps()
+
+
+# ---------------- vision (no ROS) ----------------
+def _candidates(bgr, floor_px_or_lab, keep):
+    """Find non-floor blobs inside `keep` using a pixel mask or frozen LAB median."""
+    lab = cv2.cvtColor(cv2.GaussianBlur(bgr, (5, 5), 0), cv2.COLOR_BGR2LAB).astype(np.float32)
+    ref = np.asarray(floor_px_or_lab, dtype=np.float32)
+    if ref.ndim == 1 and ref.shape[0] == 3:
+        floor_med = ref
+    else:
+        floor_med = np.median(lab[floor_px_or_lab], axis=0)
+    d = lab - floor_med
+    light = d[..., 0] > LIGHT_DL
+    dark = (~light) & (((d[..., 0] < DARK_DL) & (lab[..., 0] < DARK_MAX_L)) | (np.hypot(d[..., 1], d[..., 2]) > COLOR_DC))
+    grad = np.hypot(cv2.Sobel(lab[..., 0], cv2.CV_32F, 1, 0), cv2.Sobel(lab[..., 0], cv2.CV_32F, 0, 1))
+    out = []
+    for color, mask in (("dark", dark), ("light", light)):
+        fg = np.uint8(mask & keep) * 255
+        fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+        n, labels, stats, cents = cv2.connectedComponentsWithStats(fg, connectivity=8)
+        for i in range(1, n):
+            if stats[i, cv2.CC_STAT_AREA] < 0.002 * fg.size:
+                continue
+            m = labels == i
+            rim = cv2.morphologyEx(np.uint8(m), cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 0
+            edge = float(grad[rim].mean()) if rim.any() else 0.0
+            min_edge = EDGE_MIN if color == "light" else DARK_EDGE_MIN
+            if edge < min_edge:
+                continue
+            out.append((m, tuple(int(v) for v in stats[i]), tuple(float(v) for v in cents[i]), color, edge))
+    return lab, out
+
+
+def _describe(lab, cand):
+    m, (x, y, w, h, area), (cx, cy), color, edge = cand
+    core = cv2.erode(np.uint8(m), np.ones((7, 7), np.uint8)) > 0
+    l_med = float(np.median(lab[..., 0][core if core.any() else m]))
+    return {"cx": cx, "cy": cy, "area": area, "box": (x, y, w, h), "L": l_med, "color": color, "edge": edge}
+
+
+def compute_floor_lab(bgr, mask):
+    """Compute median CIE LAB color of `mask` in `bgr`."""
+    lab = cv2.cvtColor(cv2.GaussianBlur(bgr, (5, 5), 0), cv2.COLOR_BGR2LAB).astype(np.float32)
+    return np.median(lab[mask], axis=0).astype(np.float32)
+
+
+def wrist_calibration_mask(h, w):
+    """Lower-center + lower-border region used to learn an empty-floor LAB baseline."""
+    mask = np.zeros((h, w), bool)
+    mask[int(0.55 * h):, int(0.08 * w):int(0.92 * w)] = True
+    mask[int(0.90 * h):] = True
+    return mask
+
+
+def find_orbbec(bgr, depth_m=None, floor_lab=None):
+    """Detect floor garment in Orbbec RGB view, vetoing walls/tall objects."""
+    h, w = bgr.shape[:2]
+    if floor_lab is not None:
+        floor_ref = floor_lab
+    else:
+        floor = np.zeros((h, w), bool)
+        floor[ORB_FLOOR_ROWS[0]:ORB_FLOOR_ROWS[1]] = True
+        floor_ref = floor
+
+    keep = np.zeros((h, w), bool)
+    keep[ORB_SEARCH_TOP + 1:] = True
+    x0, y0, x1, y1 = ORB_ROBOT_BOX
+    keep[y0:y1, x0:x1] = False
+
+    lab, cands = _candidates(bgr, floor_ref, keep)
+    heights = None
+    if depth_m is not None:
+        z = cv2.remap(depth_m, _MAPS[0], _MAPS[1], cv2.INTER_NEAREST)
+        heights = np.where(z > 0.2, ORB_HEIGHT - (np.arange(h)[:, None] - ORB_K[3]) * z / ORB_K[1], np.nan)
+
+    best = None
+    for c in cands:
+        m, (_, y, _, _, area) = c[0], c[1]
+        if area < 0.002 * h * w or y <= ORB_SEARCH_TOP + 1:
+            continue
+        if heights is not None:
+            hv = heights[m]
+            hv = hv[np.isfinite(hv)]
+            if hv.size > 0.3 * area and np.percentile(hv, 90) > MAX_GARMENT_HEIGHT:
+                continue
+        if best is None or area > best[1][4]:
+            best = c
+    if best is None:
+        return None
+
+    g = _describe(lab, best)
+    g["bearing"] = math.atan2(ORB_K[2] - g["cx"], ORB_K[0])
+    g["ahead_m"] = ORB_X + ORB_K[1] * ORB_HEIGHT / (g["cy"] - ORB_K[3]) if g["cy"] > ORB_K[3] + 5 else None
+    if g["ahead_m"] is not None and g["ahead_m"] > MAX_SEARCH_AHEAD_M:
+        return None
+    return g
+
+
+def find_wrist(bgr, floor_lab=None, min_y=WRIST_MIN_Y):
+    """Detect garment in wrist RGB view, rejecting distant top-edge blobs."""
+    h, w = bgr.shape[:2]
+    if floor_lab is not None:
+        floor_ref = floor_lab
+    else:
+        ring = np.zeros((h, w), bool)
+        ring[int(0.9 * h):] = True
+        ring[int(0.4 * h):, :int(0.08 * w)] = True
+        ring[int(0.4 * h):, int(0.92 * w):] = True
+        floor_ref = ring
+
+    lab, cands = _candidates(bgr, floor_ref, np.ones((h, w), bool))
+    best = None
+    for c in cands:
+        x, y, bw, _, area = c[1]
+        _, cy = c[2]
+        if area < 0.01 * h * w:
+            continue
+        if y <= 5 or cy < min_y:
+            continue
+        if y == 0 and (x == 0 or x + bw == w):
+            continue
+        if best is None or area > best[1][4]:
+            best = c
+    return None if best is None else _describe(lab, best)
+
+
+def compute_wrist_approach_cmd(cx, cy, stop_x, stop_y, tol_x, tol_y):
+    """Compute stiction-aware (vx, wz, settled) base command from wrist pixel error."""
+    err_x = float(stop_x - cx)
+    err_y = float(stop_y - cy)
+    if abs(err_x) <= tol_x and abs(err_y) <= tol_y:
+        return 0.0, 0.0, True
+
+    wz = math.copysign(max(0.18, min(0.40, 0.0022 * abs(err_x))), err_x) if abs(err_x) > tol_x else 0.0
+    vx = math.copysign(max(0.06, min(0.12, 0.0009 * abs(err_y))), err_y) if abs(err_y) > tol_y else 0.0
+    if abs(err_x) > 80.0:
+        vx = 0.0
+    return vx, wz, False
+
+
+def draw(bgr, g, label):
+    out = bgr.copy()
+    if g:
+        x, y, w, h = g["box"]
+        cv2.rectangle(out, (x, y), (x + w, y + h), (0, 255, 0), 2)
+        cv2.circle(out, (int(g["cx"]), int(g["cy"])), 6, (0, 0, 255), -1)
+        label += " %s L=%.0f e=%.0f" % (g["color"], g["L"], g["edge"])
+    cv2.rectangle(out, (0, 0), (out.shape[1], 30), (0, 0, 0), -1)
+    cv2.putText(out, label, (6, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+    return out
+
+
+def self_check():
+    floor = np.full((480, 640, 3), (60, 85, 125), np.uint8)
+    assert find_orbbec(floor) is None and find_wrist(floor) is None
+
+    for color, want in (((235, 235, 235), "light"), ((15, 15, 15), "dark")):
+        img = floor.copy()
+        cv2.rectangle(img, (100, 340), (220, 400), color, -1)
+        g = find_orbbec(img)
+        assert g and g["color"] == want and g["bearing"] > 0, g
+
+        img = floor.copy()
+        cv2.rectangle(img, (250, 250), (420, 380), color, -1)
+        g = find_wrist(img)
+        assert g and g["color"] == want and abs(g["cx"] - 335) < 3, g
+
+    glare = cv2.GaussianBlur(
+        cv2.ellipse(floor.copy(), (320, 300), (60, 150), 0, 0, 360, (200, 200, 220), -1), (0, 0), 25
+    )
+    assert find_wrist(glare) is None
+
+    wall = floor.copy()
+    cv2.rectangle(wall, (500, 0), (640, 420), (220, 220, 220), -1)
+    assert find_orbbec(wall) is None
+
+    tall = floor.copy()
+    cv2.rectangle(tall, (300, 330), (420, 390), (230, 230, 230), -1)
+    depth = np.zeros((480, 640), np.float32)
+    depth[300:420, 280:450] = 1.6
+    assert find_orbbec(tall, depth) is None
+
+    # Top-edge distant object on wrist (cy < WRIST_MIN_Y / y <= 5) must be rejected
+    top_blob = floor.copy()
+    cv2.rectangle(top_blob, (240, 0), (380, 42), (235, 235, 235), -1)
+    assert find_wrist(top_blob) is None, find_wrist(top_blob)
+
+    # Large close garment covering border ring must still be detected with frozen floor_lab
+    frozen_lab = compute_floor_lab(floor, wrist_calibration_mask(480, 640))
+    huge_cloth = floor.copy()
+    cv2.rectangle(huge_cloth, (10, 80), (630, 479), (20, 20, 20), -1)
+    assert find_wrist(huge_cloth, floor_lab=None) is None
+    g_huge = find_wrist(huge_cloth, floor_lab=frozen_lab)
+    assert g_huge is not None and g_huge["color"] == "dark", g_huge
+
+    # Approach command signs, stiction floor, heading-first gate, and settle window
+    vx, wz, settled = compute_wrist_approach_cmd(333, 310, 333, 310, 28, 24)
+    assert not settled is False and vx == 0.0 and wz == 0.0
+    vx, wz, settled = compute_wrist_approach_cmd(350, 320, 333, 310, 28, 24)
+    assert settled and vx == 0.0 and wz == 0.0
+    vx, wz, settled = compute_wrist_approach_cmd(280, 200, 333, 310, 28, 24)
+    assert (not settled) and vx >= 0.06 and wz >= 0.18
+    vx, wz, settled = compute_wrist_approach_cmd(450, 200, 333, 310, 28, 24)
+    assert (not settled) and vx == 0.0 and wz <= -0.18
+    vx, wz, settled = compute_wrist_approach_cmd(333, 380, 333, 310, 28, 24)
+    assert (not settled) and vx <= -0.06 and wz == 0.0
+
+    # Post-lift carry rotation: default RIGHT (150) to clear Orbbec view, or sort side
+    assert resolve_carry_j1() == J1_RIGHT
+    assert resolve_carry_j1(sort_color="light") == J1_RIGHT
+    assert resolve_carry_j1(sort_color="dark") == J1_LEFT
+    assert resolve_carry_j1(keep_center=True) is None
+
+    print("self-check ok")
+
+
+# ---------------- ROS helpers ----------------
+def ros_image_to_bgr(msg):
+    enc = (msg.encoding or "").lower()
+    raw = np.frombuffer(msg.data, dtype=np.uint8)
+    if enc in ("rgb8", "bgr8"):
+        img = raw.reshape((msg.height, msg.width, 3))
+        return cv2.cvtColor(img, cv2.COLOR_RGB2BGR) if enc == "rgb8" else img.copy()
+    if enc in ("rgba8", "bgra8"):
+        img = raw.reshape((msg.height, msg.width, 4))
+        code = cv2.COLOR_RGBA2BGR if enc == "rgba8" else cv2.COLOR_BGRA2BGR
+        return cv2.cvtColor(img, code)
+    if enc in ("mono8", "8uc1"):
+        img = raw.reshape((msg.height, msg.width))
+        return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    return None
+
+
+def ros_depth_to_m(msg):
+    enc = (msg.encoding or "").lower()
+    h, w, step = msg.height, msg.width, msg.step
+    raw = np.frombuffer(msg.data, dtype=np.uint8)
+
+    def rows(nbytes_per_px, dtype):
+        arr = np.ascontiguousarray(raw.reshape((h, step))[:, : w * nbytes_per_px]).view(dtype).reshape((h, w))
+        if msg.is_bigendian and arr.dtype.itemsize > 1:
+            arr = arr.byteswap()
+        return arr
+
+    if enc in ("16uc1", "mono16"):
+        return rows(2, np.uint16).astype(np.float32) / 1000.0
+    if enc == "32fc1":
+        return np.nan_to_num(rows(4, np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    return None
+
+
+def send_servos(pub, pairs, duration_sec):
+    """Publish clamped servo pulses with integer duration >= 1 s."""
+    from hiwonder_servo_msgs.msg import MultiRawIdPosDur, RawIdPosDur
+
+    dur = max(1, int(round(duration_sec)))
+    items = []
+    for sid, pulse in pairs:
+        sid_i = int(sid)
+        p = clamp(pulse, GRIPPER_MIN, GRIPPER_MAX) if sid_i == 10 else clamp(pulse, SERVO_MIN, SERVO_MAX)
+        items.append(RawIdPosDur(id=sid_i, position=p, duration=dur))
+    pub.publish(MultiRawIdPosDur(id_pos_dur_list=items))
+
+
+def send_arm_pose(pub, j1_pulse, arm_dict, grip_pulse, duration_sec):
+    pairs = [
+        (1, j1_pulse),
+        (2, arm_dict[2]),
+        (3, arm_dict[3]),
+        (4, arm_dict[4]),
+        (5, arm_dict[5]),
+        (10, grip_pulse),
+    ]
+    send_servos(pub, pairs, duration_sec)
+
+
+def resolve_carry_j1(sort_color=None, keep_center=False):
+    """Return post-lift base J1 pulse: default RIGHT (150) to clear Orbbec, or color side."""
+    if keep_center:
+        return None
+    if sort_color == "dark":
+        return J1_LEFT
+    return J1_RIGHT
+
+
+def execute_grab_sequence(rospy, joints_pub, pick_pose, carry_pose, grip_pulse, dur_s, sort_color=None, keep_center=False):
+    """Execute floor-skimming grab, high lift, and base rotation to clear Orbbec view."""
+    print("[GRAB] Stage 1/4: Lowering to floor pickup pose (grip=%d open)..." % GRIPPER_MIN, flush=True)
+    send_arm_pose(joints_pub, J1_CENTER, pick_pose, GRIPPER_MIN, dur_s)
+    rospy.sleep(dur_s + 0.4)
+    if rospy.is_shutdown():
+        return False
+
+    print("[GRAB] Stage 2/4: Closing gripper to pulse=%d..." % grip_pulse, flush=True)
+    send_servos(joints_pub, ((10, grip_pulse),), 1)
+    rospy.sleep(1.4)
+    if rospy.is_shutdown():
+        return False
+
+    print("[GRAB] Stage 3/4: Lifting to carry pose...", flush=True)
+    send_arm_pose(joints_pub, J1_CENTER, carry_pose, grip_pulse, dur_s)
+    rospy.sleep(dur_s + 0.4)
+    if rospy.is_shutdown():
+        return False
+
+    target_j1 = resolve_carry_j1(sort_color=sort_color, keep_center=keep_center)
+    if target_j1 is not None:
+        side = "RIGHT" if target_j1 == J1_RIGHT else "LEFT"
+        suffix = ("for %s garment" % sort_color) if sort_color else "to clear Orbbec view"
+        print("[GRAB] Stage 4/4: Rotating base %s (J1=%d) %s..." % (side, target_j1, suffix), flush=True)
+        send_servos(joints_pub, ((1, target_j1),), dur_s)
+        rospy.sleep(dur_s + 0.3)
+    return True
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--self-check", action="store_true", help="Run offline unit checks and exit")
+    p.add_argument("--no-drive", action="store_true", help="Observe and stream detections only: wheels never move, no grab")
+    p.add_argument(
+        "--pick-reach",
+        choices=["far", "close", "max-far"],
+        default="far",
+        help="Pickup floor pose preset: far (z=3.0cm), close (z=5.5cm), max-far (z=2.5cm)",
+    )
+    p.add_argument(
+        "--carry-pose",
+        choices=["high", "compact"],
+        default="high",
+        help="Post-pick carry pose (default: high)",
+    )
+    p.add_argument("--stop-pixel", help="Override wrist stop pixel x,y (default matches --pick-reach)")
+    p.add_argument("--grip", type=int, default=700, help="Gripper close pulse [200..700] (default: 700)")
+    p.add_argument("--tol-x", type=int, default=28, help="Wrist stop horizontal tolerance px (default: 28)")
+    p.add_argument("--tol-y", type=int, default=24, help="Wrist stop vertical tolerance px (default: 24)")
+    p.add_argument("--wrist-min-y", type=int, default=WRIST_MIN_Y, help="Min wrist centroid y to prevent top-edge false trigger (default: 70)")
+    p.add_argument("--observe-wrist", type=int, default=POSE_OBSERVE[4], help="Wrist J4 observe pulse (default: 215)")
+    p.add_argument("--duration", type=int, default=2, help="Arm move duration in integer seconds >= 1 (default: 2)")
+    p.add_argument("--no-floor-cal", action="store_true", help="Disable startup frozen wrist floor calibration")
+    p.add_argument("--sort", action="store_true", help="Rotate base RIGHT (150) for light or LEFT (850) for dark instead of always RIGHT (150)")
+    p.add_argument("--keep-center", action="store_true", help="Keep base centered at J1=500 after lift instead of rotating RIGHT (150)")
+    return p.parse_args()
+
+
+def main():
+    args = parse_args()
+    if args.self_check:
+        self_check()
+        return
+
+    import rospy
+    from geometry_msgs.msg import Twist
+    from hiwonder_servo_msgs.msg import MultiRawIdPosDur
+    from sensor_msgs.msg import Image, LaserScan
+
+    stop_px = (
+        tuple(int(v.strip()) for v in args.stop_pixel.split(","))
+        if args.stop_pixel
+        else DEFAULT_STOP_PIXELS[args.pick_reach]
+    )
+    grip_pulse = clamp(args.grip, GRIPPER_MIN, GRIPPER_MAX)
+    dur_s = max(1, int(round(args.duration)))
+    observe_pose = dict(POSE_OBSERVE)
+    observe_pose[4] = clamp(args.observe_wrist, SERVO_MIN, SERVO_MAX)
+    pick_pose = PICK_POSES[args.pick_reach]
+    carry_pose = CARRY_POSES[args.carry_pose]
+
+    def _raise(*_):
+        raise KeyboardInterrupt
+
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, _raise)
+    rospy.init_node("team2_garment_pick", disable_signals=True)
+
+    latest = {}
+    state = {"foreign": None, "near": 0, "scan_blocked": False, "scan_ts": 0.0}
+
+    def store(topic):
+        def cb(m):
+            latest[topic] = m
+        rospy.Subscriber(topic, Image, cb, queue_size=1, buff_size=2 ** 24)
+
+    for t in (ORB_RGB, ORB_DEPTH, WRIST):
+        store(t)
+
+    def scan_cb(msg):
+        arr = np.asarray(msg.ranges, dtype=np.float32)
+        if arr.size == 0:
+            return
+        angles = msg.angle_min + np.arange(arr.size, dtype=np.float32) * msg.angle_increment
+        front = arr[np.abs(angles) <= math.radians(35)]
+        valid = front[np.isfinite(front) & (front > msg.range_min)]
+        hits = int(((valid >= SCAN_MIN_M) & (valid <= SCAN_MAX_M)).sum())
+        state["scan_blocked"] = hits >= SCAN_HITS
+        state["scan_ts"] = time.time()
+
+    rospy.Subscriber(SCAN_TOPIC, LaserScan, scan_cb, queue_size=1)
+
+    def watch(m):
+        who = m._connection_header.get("callerid", "")
+        if who != rospy.get_name():
+            state["foreign"] = who
+
+    rospy.Subscriber("/jetauto_controller/cmd_vel", Twist, watch, queue_size=5)
+    rospy.Subscriber("/servo_controllers/port_id_1/multi_id_pos_dur", MultiRawIdPosDur, watch, queue_size=5)
+    cmd_pub = rospy.Publisher("/jetauto_controller/cmd_vel", Twist, queue_size=1)
+    joints_pub = rospy.Publisher("/servo_controllers/port_id_1/multi_id_pos_dur", MultiRawIdPosDur, queue_size=1)
+    debug_pub = rospy.Publisher("~image_result", Image, queue_size=1)
+
+    def stop_wheels():
+        for _ in range(5):
+            cmd_pub.publish(Twist())
+            time.sleep(0.03)
+
+    def obstacle_active(vx):
+        if state["near"] > NEAR_PIXELS and vx > 0.0:
+            return True
+        if (time.time() - state["scan_ts"]) < SCAN_STALE_S and state["scan_blocked"] and vx > 0.0:
+            return True
+        return False
+
+    def drive(vx=0.0, wz=0.0):
+        if args.no_drive:
+            return
+        t = Twist()
+        if obstacle_active(vx):
+            cmd_pub.publish(t)
+            return
+        t.linear.x = float(vx)
+        t.angular.z = float(wz)
+        cmd_pub.publish(t)
+
+    end = time.time() + 15.0
+    while len(latest) < 3 and time.time() < end and not rospy.is_shutdown():
+        time.sleep(0.1)
+    if len(latest) < 3:
+        sys.exit("missing camera topics: %s" % sorted({ORB_RGB, ORB_DEPTH, WRIST} - set(latest)))
+    time.sleep(0.5)
+
+    print(
+        "reach=%s stop_pixel=%s tol=(%d,%d) grip=%d %s; moving arm to observe pose"
+        % (args.pick_reach, list(stop_px), args.tol_x, args.tol_y, grip_pulse, "NO-DRIVE" if args.no_drive else "FULL RUN"),
+        flush=True,
+    )
+    send_arm_pose(joints_pub, J1_CENTER, observe_pose, GRIPPER_MIN, dur_s)
+    time.sleep(dur_s + 0.5)
+
+    wrist_floor_lab = None
+    if not args.no_floor_cal:
+        samples = []
+        cal_mask = None
+        for _ in range(8):
+            w_bgr = ros_image_to_bgr(latest[WRIST])
+            if w_bgr is not None:
+                if cal_mask is None:
+                    h, w = w_bgr.shape[:2]
+                    cal_mask = wrist_calibration_mask(h, w)
+                samples.append(compute_floor_lab(w_bgr, cal_mask))
+            time.sleep(0.08)
+        if samples:
+            wrist_floor_lab = np.median(np.stack(samples, axis=0), axis=0).astype(np.float32)
+            print("calibrated wrist floor LAB=%s" % [round(float(x), 1) for x in wrist_floor_lab], flush=True)
+
+    phase = "search"
+    t0 = time.time()
+    last_log = 0.0
+    last_orb = None
+    wrist_hits = 0
+    settle_hits = 0
+    wrist_lost = 0
+    last_color = None
+
+    try:
+        while not rospy.is_shutdown():
+            loop_t = time.time()
+            if state["foreign"]:
+                raise RuntimeError("human takeover from %s" % state["foreign"])
+
+            orb = ros_image_to_bgr(latest[ORB_RGB])
+            wrist = ros_image_to_bgr(latest[WRIST])
+            depth = ros_depth_to_m(latest[ORB_DEPTH])
+            if orb is None or wrist is None or depth is None:
+                time.sleep(0.05)
+                continue
+
+            near_roi = depth[60:320, 160:480]
+            state["near"] = int(((near_roi > 0.2) & (near_roi < NEAR_MM / 1000.0)).sum())
+
+            g_w = find_wrist(wrist, floor_lab=wrist_floor_lab, min_y=args.wrist_min_y)
+            if g_w is not None:
+                last_color = g_w["color"]
+            wrist_hits = wrist_hits + 1 if g_w else 0
+            g_o = None
+            note = ""
+
+            if phase == "search":
+                if wrist_hits >= WRIST_HITS:
+                    drive(0.0, 0.0)
+                    phase = "grab"
+                    t0 = time.time()
+                    settle_hits = 0
+                    wrist_lost = 0
+                    print(
+                        "wrist locked %s garment at (%.0f,%.0f) -> closed-loop approach"
+                        % (g_w["color"], g_w["cx"], g_w["cy"]),
+                        flush=True,
+                    )
+                else:
+                    g_o = find_orbbec(orb, depth)
+                    if g_o:
+                        b = g_o["bearing"]
+                        last_orb = (g_o, time.time())
+                        if abs(b) > TURN_FIRST:
+                            wz = math.copysign(max(0.18, min(0.40, 1.5 * abs(b))), b)
+                            drive(0.0, wz)
+                            note = "turn %+.0f deg" % math.degrees(b)
+                        else:
+                            drive(DRIVE_SPEED, 1.5 * b)
+                            note = "drive, bearing %+.0f deg" % math.degrees(b)
+                            if g_o["ahead_m"] is not None:
+                                note += ", ~%.2f m" % g_o["ahead_m"]
+                    elif (
+                        last_orb
+                        and (last_orb[0]["box"][1] + last_orb[0]["box"][3]) >= ORB_ROBOT_BOX[1] - 5
+                        and (time.time() - last_orb[1]) < BLIND_S
+                    ):
+                        drive(BLIND_SPEED, 0.0)
+                        note = "garment below Orbbec view, creeping forward"
+                    else:
+                        drive(0.0, 0.0)
+                        note = "no garment in view, waiting"
+                    if (time.time() - t0) > SEARCH_TIMEOUT_S and not args.no_drive:
+                        raise RuntimeError("no garment reached within search timeout")
+            else:
+                if g_w is None:
+                    drive(0.0, 0.0)
+                    settle_hits = 0
+                    wrist_lost += 1
+                    note = "wrist lost garment (%d/%d)" % (wrist_lost, WRIST_LOST_LIMIT)
+                    if wrist_lost >= WRIST_LOST_LIMIT:
+                        phase = "search"
+                        t0 = time.time()
+                        wrist_hits = 0
+                        print("[GRAB] wrist lost target; returning to search", flush=True)
+                else:
+                    wrist_lost = 0
+                    vx, wz, settled = compute_wrist_approach_cmd(
+                        g_w["cx"], g_w["cy"], stop_px[0], stop_px[1], args.tol_x, args.tol_y
+                    )
+                    err_x = g_w["cx"] - stop_px[0]
+                    err_y = g_w["cy"] - stop_px[1]
+                    if settled:
+                        settle_hits += 1
+                        drive(0.0, 0.0)
+                        note = "settled err=(%+.0f,%+.0f) %d/%d" % (err_x, err_y, settle_hits, SETTLE_HITS)
+                        if not args.no_drive and settle_hits >= SETTLE_HITS:
+                            stop_wheels()
+                            sort_color = last_color if args.sort else None
+                            ok = execute_grab_sequence(
+                                rospy,
+                                joints_pub,
+                                pick_pose,
+                                carry_pose,
+                                grip_pulse,
+                                dur_s,
+                                sort_color=sort_color,
+                                keep_center=args.keep_center,
+                            )
+                            if ok:
+                                print("GRAB FINISHED (%s garment)" % (last_color or "unknown"), flush=True)
+                            break
+                    else:
+                        settle_hits = 0
+                        drive(vx, wz)
+                        note = "approach err=(%+.0f,%+.0f) cmd=(%.2f,%.2f)" % (err_x, err_y, vx, wz)
+                if (time.time() - t0) > GRAB_TIMEOUT_S and not args.no_drive:
+                    raise RuntimeError("grab did not settle within timeout")
+
+            if obstacle_active(DRIVE_SPEED):
+                note += " | PAUSED: obstacle"
+
+            w_vis = draw(wrist, g_w, "wrist")
+            sx, sy = stop_px
+            cv2.rectangle(w_vis, (sx - args.tol_x, sy - args.tol_y), (sx + args.tol_x, sy + args.tol_y), (255, 0, 255), 2)
+            cv2.drawMarker(w_vis, (sx, sy), (255, 0, 255), cv2.MARKER_CROSS, 16, 2)
+            vis = np.hstack((draw(orb, g_o, "Orbbec [%s]" % phase), w_vis))
+            cv2.putText(vis, note, (8, 470), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+            vis = cv2.resize(vis, (640, 240), interpolation=cv2.INTER_AREA)
+            debug_pub.publish(Image(height=240, width=640, encoding="bgr8", step=640 * 3, data=vis.tobytes()))
+
+            if (time.time() - last_log) > 1.0:
+                print("[%s] %s" % (phase, note), flush=True)
+                last_log = time.time()
+
+            time.sleep(max(0.0, 0.1 - (time.time() - loop_t)))
+    except (RuntimeError, KeyboardInterrupt) as e:
+        print("STOPPED: %r" % (e,), flush=True)
+    finally:
+        if not args.no_drive:
+            stop_wheels()
+        print("wheels zero", flush=True)
+
+
+if __name__ == "__main__":
+    main()

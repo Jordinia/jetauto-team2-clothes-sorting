@@ -1,0 +1,21 @@
+<launch>
+  <arg name="map_file"/>
+  <arg name="sim" default="false"/>
+  <include file="$(find jetauto_navigation)/launch/include/load_map.launch">
+    <arg name="robot_name" value="/"/>
+    <arg name="map_file" value="$(arg map_file)"/>
+  </include>
+  <include file="$(find jetauto_slam)/launch/include/jetauto_robot.launch">
+    <arg name="app" value="false"/>
+    <arg name="robot_name" value="/"/>
+    <arg name="master_name" value="/"/>
+    <arg name="use_joy" value="false"/>
+    <arg name="set_pose" value="false"/>
+    <arg name="sim" value="$(arg sim)"/>
+  </include>
+  <include file="$(find jetauto_navigation)/launch/include/navigation_base.launch">
+    <arg name="robot_name" value="/"/>
+    <arg name="master_name" value="/"/>
+  </include>
+  <rosparam file="$(find team2_autonomous_mission)/config/safe_footprint_override.yaml" command="load" ns="move_base"/>
+</launch>
