@@ -1,29 +1,9 @@
----
-id: PB-JETAUTO-PRO-TROUBLESHOOTING-20261113
-title: "JetAuto Pro Field Troubleshooting Playbook for Lab Sessions"
-type: playbook
-created: 2026-11-13
-updated: 2026-11-14
-verified_at: 2026-11-14T17:15:00+08:00
-status: active
-course: Robotics
-course_code: CSIE5047
-semester: 2026-fall
-tags: [robotics, jetauto-pro, playbook, troubleshooting, commands, field-guide]
-sources:
-  - "[[START-HERE|Teammate Quick-Start Guide]]"
-  - "[[2026-11-13-system-audit|Master System Audit]]"
-  - "[[audit-review-20261113|Independent Audit Review]]"
-  - "[[sensors-and-diagnostics|Sensor Diagnostics]]"
-  - "[[teleoperation-and-motor-control|Teleoperation and Motor Control Guide]]"
----
-
-# JetAuto Pro Field Troubleshooting Playbook for Lab Sessions
+﻿# JetAuto Pro Field Troubleshooting Playbook for Lab Sessions
 
 This playbook defines step-by-step diagnostic procedures for Robotics Team 2 during in-lab testing in Yongling Building Room 412. Commands without tags are **read-only diagnostics**. Procedures marked **[REQUIRES TA APPROVAL]** alter runtime state, restart shared drivers, or modify files and must only be executed after confirming with course TAs and verifying physical surroundings.
 
 > [!CAUTION]
-> **Never run broad `killall -9` commands** (such as killing all `python` or `python3` processes) on this shared robot. Doing so terminates background system scripts (`hw_wifi.py`, `clear_log.py`) and can disrupt other teams' work. Also remember that **software node restarts are never an emergency stop**—always use the physical power switch on the expansion board to halt unintended motion.
+> **Never run broad `killall -9` commands** (such as killing all `python` or `python3` processes) on this shared robot. Doing so terminates background system scripts (`hw_wifi.py`, `clear_log.py`) and can disrupt other teams' work. Also remember that **software node restarts are never an emergency stop**â€”always use the physical power switch on the expansion board to halt unintended motion.
 
 ---
 
@@ -40,7 +20,7 @@ The IP address `10.104.225.240` was dynamically leased from a mobile hotspot (`1
    ```powershell
    Test-NetConnection -ComputerName <CURRENT_ROBOT_IP> -Port 22
    ```
-2. **Option A — Micro-USB Virtual Ethernet (Most Reliable in Lab):**
+2. **Option A â€” Micro-USB Virtual Ethernet (Most Reliable in Lab):**
    Plug a Micro-USB data cable from your laptop into the Jetson Nano's Micro-USB OTG port and SSH into the fixed USB gadget IP:
    ```bash
    ssh jetauto@192.168.55.1
@@ -49,7 +29,7 @@ The IP address `10.104.225.240` was dynamically leased from a mobile hotspot (`1
    ```bash
    /sbin/ip -br addr show wlan0
    ```
-3. **Option B — Hiwonder AP Fallback Mode:**
+3. **Option B â€” Hiwonder AP Fallback Mode:**
    If the configured hotspot is off, wait 45 seconds after boot for `hw_wifi.py` to broadcast its fallback access point (`HW-<serial>`). Join that Wi-Fi network from your laptop and connect to:
    ```bash
    ssh jetauto@192.168.149.1
@@ -134,7 +114,7 @@ Request TA approval before restarting shared ROS drivers. Terminate only the `/r
 ```bash
 zsh -c 'source ~/.zshrc; rosnode kill /ros_robot_controller'
 ```
-If `jetauto_controller.launch` is running with `respawn="true"`, it will respawn `ros_robot_controller_node.py` within 2–3 seconds and bind to the current `/dev/rrc` symlink. If no parent `roslaunch` is active, see Section 9 below.
+If `jetauto_controller.launch` is running with `respawn="true"`, it will respawn `ros_robot_controller_node.py` within 2â€“3 seconds and bind to the current `/dev/rrc` symlink. If no parent `roslaunch` is active, see Section 9 below.
 
 ### Step 3: Verify IMU and Battery Telemetry (Read-Only)
 ```bash
@@ -204,7 +184,7 @@ rosrun tf tf_echo base_footprint lidar_frame
 ## 9. Supervised Laptop WASD Teleoperation
 
 > [!WARNING]
-> **Supervised use only — stopping behavior requires validation.**
+> **Supervised use only â€” stopping behavior requires validation.**
 > Pressing `w` (`+0.20 m/s`) or `s` (`-0.20 m/s`) latches continuous linear motion. Pressing `s` drives **backward** and does not stop the robot. Use `Ctrl+C` to send a zero-velocity `Twist` message on exit, and keep a spotter next to the physical power switch. Full details: [Teleoperation and Motor Control Guide](teleoperation-and-motor-control.md).
 
 ### Step 1: Verify Controller Health (Read-Only)

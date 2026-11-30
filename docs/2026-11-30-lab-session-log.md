@@ -1,21 +1,4 @@
----
-id: LOG-JETAUTO-PRO-LAB-20261130
-title: "Nov 30, 2026 Lab Session Log: Garment Pick, Manual SLAM, Patrol 11/11, and Vision Debug"
-type: lab-log
-status: verified
-created: 2026-11-30
-updated: 2026-11-30
-course: Robotics
-course_code: CSIE5047
-semester: 2026-fall
-team: 2
-tags: [robotics, jetauto-pro, slam, patrol, garment-pick, rviz2, ros1, troubleshooting]
-sources:
-  - "[[monday-lab-test-plan-and-integrated-runbook|Monday Lab Runbook]]"
-  - "[[README|JetAuto Pro Audit Hub]]"
----
-
-# Nov 30, 2026 Lab Session Log (`10.217.210.240`)
+﻿# Nov 30, 2026 Lab Session Log (`10.217.210.240`)
 
 ## 1. Summary of Outcomes
 
@@ -23,7 +6,7 @@ sources:
 | :--- | :---: | :--- |
 | **RPLIDAR A1 + USB bring-up** | `WORKING` | `/scan` steady (`~7.20 Hz` via `rostopic hz`, `10.0 Hz` Boost in `rplidarNode`), Astra Pro Plus, `usb_cam`, and 7 servos online after stopping `start_app_node`, setting `1-2*/power/control=on`, and linking `/dev/lidar`. |
 | **Standalone Garment Pick (`team2_garment_pick.py`)** | `WORKING` | Picked folded lavender towel autonomously (`far` preset `z=3.0 cm`, `--grip 700`, `--observe-wrist 215`). Added default post-lift `J1=150` right swing to clear Orbbec. |
-| **Manual SLAM + WSL2 RViz2 (`monday_room1`)** | `WORKING` | Mapped cardboard pen via `slam.launch` + `rosbridge.launch` + `wsl2_slam_rviz2_bridge.py --ip 10.217.210.240` + `rviz2`; saved `192×192 @ 0.050 m/pix` map to `/home/jetauto/.ros/team2_mission/monday_room1.{pgm,yaml}`. |
+| **Manual SLAM + WSL2 RViz2 (`monday_room1`)** | `WORKING` | Mapped cardboard pen via `slam.launch` + `rosbridge.launch` + `wsl2_slam_rviz2_bridge.py --ip 10.217.210.240` + `rviz2`; saved `192Ã—192 @ 0.050 m/pix` map to `/home/jetauto/.ros/team2_mission/monday_room1.{pgm,yaml}`. |
 | **Pure Patrol (`patrol-pick --no-pick`)** | `WORKING` | Completed `[PATROL-PICK] Cycle 1 reached 11 of 11` waypoints at `--clearance 0.35 --spacing 0.5 --timeout 30 --loops 1` from `(0, 0, 0)` after `route()` safe-cell snap and TEB tuning. |
 | **Autonomous `explore-pick`** | `FAILED` | Started tucked against styrofoam/sofa (`Failed to get a plan`), then hit a `1-2.4` USB hub reset (`Errno 19` / `Errno 5`). |
 | **Patrol + Garment Pick (`patrol-pick` with vision)** | `FAILED` | Triggered false Orbbec lock (`bearing=-22`, `+17`, `-17`) on non-garment bright targets; wrong debug stream URL (`/team2_garment_pick/image_result` instead of `/team2_mission/image_result`) hid the overlay. |
@@ -35,7 +18,7 @@ sources:
 ![Picked lavender towel in high carry pose](assets/2026-11-30/1878992.jpg)
 
 1. **Default wrist angle (`--observe-wrist 215`) vs. tilted up:**
-   - Raising `J4` to view further ahead pulled the distant towel, white wall baseboard, and overhead floor glare into `/usb_cam`, where `MORPH_CLOSE` (`15×15`) bridged glare with the far cloth and triggered `[grab]` ~1.2 m early over empty wood planks.
+   - Raising `J4` to view further ahead pulled the distant towel, white wall baseboard, and overhead floor glare into `/usb_cam`, where `MORPH_CLOSE` (`15Ã—15`) bridged glare with the far cloth and triggered `[grab]` ~1.2 m early over empty wood planks.
    - Default `J4 = 215` points steeply at the near floor, matches `DEFAULT_STOP_PIXELS["far"] = (333, 310)`, and completed the pickup cleanly.
 2. **Post-lift carry rotation (`J1 = 150`):**
    - At `J1 = 500`, the raised arm and hanging cloth sat directly in front of the Orbbec depth camera (`1878992.jpg`).
@@ -50,7 +33,7 @@ sources:
 ![Initial autonomous explore start tucked beside styrofoam and sofa](assets/2026-11-30/6186.jpg)
 
 - **Python 3 `tf2_ros` crash fixed:** `team2_mission.py` failed on startup with `ImportError: dynamic module does not define module export function (PyInit__tf2)` because ROS Melodic's `_tf2.so` targets Python 2.7. Replaced `tf2_ros` with a pure-Python `/tf` chain resolver (`_resolve_tf_chain`) and added a 15 s `/scan` watchdog in `explore-pick`.
-- **Tight starting corner:** Starting tucked against the white styrofoam block and black sofa (`6186.jpg`) placed the `36×28 cm` footprint inside the `0.30 m` inflation zone (`Failed to get a plan`, `Rotate recovery can't rotate in place`).
+- **Tight starting corner:** Starting tucked against the white styrofoam block and black sofa (`6186.jpg`) placed the `36Ã—28 cm` footprint inside the `0.30 m` inflation zone (`Failed to get a plan`, `Rotate recovery can't rotate in place`).
 - **USB `1-2.4` hub disconnect (`11:27`, `11:43`, `11:44`):** Under motor load, hub `1-2.4` dropped and re-enumerated (`OSError: [Errno 19] No such device`, `Errno 5: Input/output error` in `ros_robot_controller_node.py`), leaving wheels rolling on the last reverse command and shifting RPLIDAR between `/dev/ttyUSB0` and `/dev/ttyUSB1` while `/dev/lidar` still pointed at the old port.
 - **Recovery:** Re-linked `/dev/lidar` to the active `1-2.4.4:1.0` `ttyUSB*` port (`sudo ln -sf /dev/ttyUSB0 /dev/lidar`) and re-applied `echo on | sudo tee /sys/bus/usb/devices/1-2*/power/control`.
 
@@ -66,7 +49,7 @@ sources:
    wsl -d Ubuntu-24.04 -- bash -lc "source /opt/ros/jazzy/setup.bash && python3 /mnt/d/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/wsl2_slam_rviz2_bridge.py --ip 10.217.210.240"
    wsl -d Ubuntu-24.04 -- bash -lc "source /opt/ros/jazzy/setup.bash && rviz2 -d /mnt/d/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/jetauto_slam_ros2.rviz"
    ```
-3. Drove manually with `team2_manual_arm_wasd.py` and saved `/home/jetauto/.ros/team2_mission/monday_room1.{pgm,yaml}` (`192×192 @ 0.050 m/pix`, `origin [-5.0, -5.0, 0.0]`).
+3. Drove manually with `team2_manual_arm_wasd.py` and saved `/home/jetauto/.ros/team2_mission/monday_room1.{pgm,yaml}` (`192Ã—192 @ 0.050 m/pix`, `origin [-5.0, -5.0, 0.0]`).
 
 ---
 

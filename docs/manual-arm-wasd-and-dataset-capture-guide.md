@@ -1,25 +1,6 @@
----
-id: GUIDE-JETAUTO-PRO-ARM-WASD-DATASET-20261123
-title: "Hiwonder JetAuto Pro Lab Runbook — Dual Cameras, Dataset Recording, Arm Grip, and Safe WASD"
-type: guide
-status: ready-for-lab-test
-created: 2026-11-22
-updated: 2026-11-23
-course: Robotics
-course_code: CSIE5047
-semester: 2026-fall
-team: 2
-tags: [robotics, jetauto-pro, arm, gripper, wasd, dataset, usb-cam, orbbec, web-video-server]
-sources:
-  - "[[START-HERE|Teammate Quick-Start Guide]]"
-  - "[[slam-mapping-and-camera-streaming-guide|Manual SLAM & Camera Streaming Guide]]"
-  - "[[teleoperation-and-motor-control|Teleoperation and Motor Control Guide]]"
-  - "[[2026-11-14-team-handover|Session Handover Report & Nov 19 Addendum]]"
----
+﻿# JetAuto Pro Lab Runbook â€” Dual Cameras, Dataset Recording, Arm Grip, and Safe WASD
 
-# JetAuto Pro Lab Runbook — Dual Cameras, Dataset Recording, Arm Grip, and Safe WASD
-
-This field checklist covers tomorrow's lab session in **Yongling Building 4F, Room 412**: starting both the **Orbbec Astra Pro Plus** and **arm wrist USB camera**, capturing a labeled image dataset on your laptop without filling the Jetson's 98%-full disk, and manually running the full **start → arm down → grip → arm up → WASD drive → arm down → gripper off** sequence.
+This field checklist covers tomorrow's lab session in **Yongling Building 4F, Room 412**: starting both the **Orbbec Astra Pro Plus** and **arm wrist USB camera**, capturing a labeled image dataset on your laptop without filling the Jetson's 98%-full disk, and manually running the full **start â†’ arm down â†’ grip â†’ arm up â†’ WASD drive â†’ arm down â†’ gripper off** sequence.
 
 > [!CAUTION]
 > **Physical safety and shared-robot rules:**
@@ -61,7 +42,7 @@ ssh -t jetauto@<ROBOT_IP> "sudo systemctl stop start_app_node"
 ssh jetauto@<ROBOT_IP> "pkill -f '[r]oslaunch|[r]osmaster|[r]osout|[r]plidarNode|[r]os_robot_controller_node.py|[o]dom_publisher.py|[s]lam_gmapping|[u]sb_cam_node|[i]mage_proc|[o]rbbec_camera_node|[w]eb_video_server|[r]viz|[t]eleop_key_control.py|[c]ontroller_manager.py|[j]oint_state_publisher.py|[e]kf_localization_node|[s]can_to_scan_filter_chain|[j]oystick_control.py|[r]obot_state_publisher|[i]nit_pose.py|[t]eam2_' || true"
 ```
 
-### 1.4 Terminal 1 — Start Base, 6-DOF Arm, LiDAR, Wrist USB Cam, and Orbbec Camera
+### 1.4 Terminal 1 â€” Start Base, 6-DOF Arm, LiDAR, Wrist USB Cam, and Orbbec Camera
 `slam.launch` includes `jetauto_robot.launch`, which starts `/ros_robot_controller`, `/hiwonder_servo_manager`, `/usb_cam/image_raw`, and `/depth_cam/rgb/image_raw` together without node collisions (`-t` is required so `Ctrl+C` terminates remote `roslaunch` instead of orphaning ROS nodes):
 
 ```bash
@@ -72,7 +53,7 @@ Wait ~10 seconds until servo initialization and camera streams settle.
 
 *(Alternative if you want stationary arm + cameras **without** SLAM/LiDAR: run `roslaunch jetauto_controller jetauto_controller.launch`, `roslaunch jetauto_peripherals usb_cam.launch`, and `roslaunch jetauto_peripherals depth_cam.launch` in separate terminals instead of `slam.launch`.)*
 
-### 1.5 Terminal 2 — Start `web_video_server` and View Both Cameras
+### 1.5 Terminal 2 â€” Start `web_video_server` and View Both Cameras
 ```bash
 ssh -t jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; rosrun web_video_server web_video_server'"
 ```
@@ -93,7 +74,7 @@ JC's script `~/capture_frames.py` writes directly to `/media/jetauto/<SD_UUID>/g
 Because **Task 3 requires moving the arm out of camera view** after placing tape marks on the floor, capture all three tasks with the **chassis-fixed Orbbec Astra Pro Plus** (`/depth_cam/rgb/image_raw` + `/depth_cam/depth/image_raw`), whose camera-to-base extrinsic matrix stays fixed when the arm moves:
 1. **Task 1 (`empty_floor`, ~20 frames):** Builds the static background model of Yongling 412 floor tiles for background subtraction.
 2. **Task 2 (clothes on floor, ~150 frames):** Provides training/evaluation data across fabric classes (white, black, jeans, printed shirt), deformation (flat vs. crumpled), and range (near vs. far).
-3. **Task 3 (`tape_marks`, 6–9 floor points + arm `(x, y)` coordinates):** Pairs pixel coordinates `(u, v)` of numbered tape marks (captured with the arm out of view) with physical arm Forward-Kinematics `(x, y)` meters to solve the ground-plane homography `H: (u, v) -> (x, y)` (plus 3D camera-to-arm alignment from depth).
+3. **Task 3 (`tape_marks`, 6â€“9 floor points + arm `(x, y)` coordinates):** Pairs pixel coordinates `(u, v)` of numbered tape marks (captured with the arm out of view) with physical arm Forward-Kinematics `(x, y)` meters to solve the ground-plane homography `H: (u, v) -> (x, y)` (plus 3D camera-to-arm alignment from depth).
 
 ### Step 2.1: List Active Camera Topics (`capture_frames.py --list`)
 With `slam.launch` running in Terminal 1, run in **Terminal 3**:
@@ -104,7 +85,7 @@ ssh jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; python ~/capture_frames.py --li
 
 Confirm you see `/depth_cam/rgb/image_raw`, `/depth_cam/depth/image_raw`, and `/usb_cam/image_raw` alongside their `camera_info` topics.
 
-### Step 2.2: Capture Task 1 — Empty Floor (~20 Frames)
+### Step 2.2: Capture Task 1 â€” Empty Floor (~20 Frames)
 Clear the floor in front of the robot and move the arm out of view (`--out-view`) if desired, then capture 20 frames (auto-stops after `--max 20`):
 
 ```bash
@@ -113,8 +94,8 @@ ssh jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; python ~/capture_frames.py --co
 
 *(Optional wrist-cam baseline: `python ~/capture_frames.py --color /usb_cam/image_raw --tag empty_floor_wrist --rate 1 --max 20`.)*
 
-### Step 2.3: Capture Task 2 — Clothes on Floor (~150 Frames Across 4 Categories)
-Run four ~40-frame batches (`~160` total frames). Between frames, vary **flat vs. crumpled** and **near (`~20 cm`) vs. far (`~45–60 cm`)**:
+### Step 2.3: Capture Task 2 â€” Clothes on Floor (~150 Frames Across 4 Categories)
+Run four ~40-frame batches (`~160` total frames). Between frames, vary **flat vs. crumpled** and **near (`~20 cm`) vs. far (`~45â€“60 cm`)**:
 
 1. **White garment (~40 frames):**
    ```bash
@@ -135,7 +116,7 @@ Run four ~40-frame batches (`~160` total frames). Between frames, vary **flat vs
 
 *(Optional continuous wrist-camera dataset on your laptop using 0 MB on the Jetson: run `& "D:\JOB\NTU\Projects\Class\Robotics\.tmp\team2-python\python.exe" laptop_dataset_recorder.py --ip <ROBOT_IP> --label light --camera both --fps 2` from PowerShell while `web_video_server` is open in Terminal 2.)*
 
-### Step 2.4: Capture Task 3 — 6 to 9 Gripper Floor Tape Marks + Arm `(x, y)` Table
+### Step 2.4: Capture Task 3 â€” 6 to 9 Gripper Floor Tape Marks + Arm `(x, y)` Table
 Keep the robot wheels stationary throughout Task 3 so the floor-to-camera pose never shifts!
 
 1. **Run the 9-point gripper calibration helper in Terminal 3 (`ssh -t`):**
@@ -143,8 +124,8 @@ Keep the robot wheels stationary throughout Task 3 so the floor-to-camera pose n
    ssh -t jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; python3 /home/jetauto/team2_ws/scripts/team2_floor_grid_calibration.py'"
    ```
 2. **At each point (`P1` through `P9`):**
-   - Use `w` / `s` (height `±0.5 cm`), `i` / `k` (forward/back `±1 cm`), `j` / `l` (left/right `±1 cm`), and `q` / `e` (wrist pitch) until the closed gripper tip (`ID 10 = 680`) **barely touches the floor tile**.
-   - Place a piece of masking tape directly under the gripper tip and write its point number (`1`–`9`) visibly on the tape.
+   - Use `w` / `s` (height `Â±0.5 cm`), `i` / `k` (forward/back `Â±1 cm`), `j` / `l` (left/right `Â±1 cm`), and `q` / `e` (wrist pitch) until the closed gripper tip (`ID 10 = 680`) **barely touches the floor tile**.
+   - Place a piece of masking tape directly under the gripper tip and write its point number (`1`â€“`9`) visibly on the tape.
    - Press **`ENTER`** to record the arm's Forward-Kinematics `(x_m, y_m, z_m)` and servo pulses `[id1..id5]` to `tape_marks_xy_<timestamp>.csv/.json` on the SD card, then advance automatically to the next point.
 3. **Move arm out of Orbbec view (`o` key after `P9`, or run manually):**
    ```bash
@@ -174,7 +155,7 @@ Keep the robot wheels stationary throughout Task 3 so the floor-to-camera pose n
 
 ---
 
-## Phase 3: Manual Sequence — Start → Arm Down → Grip → Arm Up → WASD → Arm Down → Gripper Off
+## Phase 3: Manual Sequence â€” Start â†’ Arm Down â†’ Grip â†’ Arm Up â†’ WASD â†’ Arm Down â†’ Gripper Off
 
 ### Option A: Interactive Keyboard Controller (Recommended)
 Run `team2_manual_arm_wasd.py` in **Terminal 3** with `ssh -t` (required for raw keyboard capture):
@@ -189,10 +170,10 @@ Execute your exact test sequence with single keypresses:
 | :---: | :--- | :---: | :--- |
 | **1** | **Normal / Compact Center (Unblocked Orbbec)** | **`0`** or **`h`** | `IDs [1,2,3,4,5] = [500, 700, 15, 290, 500]` (wider wrist-cam view), keeping forward Orbbec camera clear |
 | **2** | **1-Button Take & Carry Right** | **`t`** | Center (`500`) -> Stretched Far (`[173,307,395,500]`) -> Grip (`700`) -> High Forward (`[375,435,575,500]`) -> Rotate Right (`150`) |
-| **3** | **Manual Pick Steps (Optional)** | **`2`** (or **`4`**) -> **`g`** -> **`1`** -> **`e`** | `2` (`+19.7cm`) / `4` (`+22.7cm`) / `5` (close); `6` (max fwd horiz `+30.9cm`); `g` closes to `700` (`[`/`]` `±20`); `1` lifts high (`z=58.3cm`); `3` max height (`z=62.9cm`); `q`/`c`/`e` Left/Center/Right |
+| **3** | **Manual Pick Steps (Optional)** | **`2`** (or **`4`**) -> **`g`** -> **`1`** -> **`e`** | `2` (`+19.7cm`) / `4` (`+22.7cm`) / `5` (close); `6` (max fwd horiz `+30.9cm`); `g` closes to `700` (`[`/`]` `Â±20`); `1` lifts high (`z=58.3cm`); `3` max height (`z=62.9cm`); `q`/`c`/`e` Left/Center/Right |
 | **4** | **Drive Robot Manually (WASD)** | **`w`/`a`/`s`/`d`** then **`SPACE`** | Moves base (`0.18 m/s`, `0.45 rad/s`) with cloth held safely to the side; **`SPACE` or `x` stops wheels** |
 | **5** | **1-Button Return Center & Basket Drop** | **`y`** | Base to center (`500`, high `grip=700`) -> Stretch max fwd (`[160,500,500,500]`, `+30.4cm`) -> Open (`200`) -> Compact center (`0`) |
-| **6** | **Manual Fine-Tune / Release** | **`u`/`j`**, **`i`/`k`**, **`o`/`l`**, **`f`** (`r`) | `u/j` (J2 `±25`), `i/k` (J3 `±25`), `o/l` (J4 `±25`); `f`/`r` opens gripper (`200`) |
+| **6** | **Manual Fine-Tune / Release** | **`u`/`j`**, **`i`/`k`**, **`o`/`l`**, **`f`** (`r`) | `u/j` (J2 `Â±25`), `i/k` (J3 `Â±25`), `o/l` (J4 `Â±25`); `f`/`r` opens gripper (`200`) |
 | **7** | **Capture Dataset Pair / Exit** | **`p`** / **`Ctrl+C`** | `p` saves both camera frames; `Ctrl+C` publishes zero `Twist` and exits |
 
 ### Option B: Standalone Basket Return-and-Drop Simulator & CLI Actions (Terminal 3)

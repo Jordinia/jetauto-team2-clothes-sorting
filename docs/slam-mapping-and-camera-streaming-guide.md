@@ -1,23 +1,4 @@
----
-id: GUIDE-JETAUTO-PRO-SLAM-STREAM-20261119
-title: "Hiwonder JetAuto Pro Manual Gmapping SLAM, Dual Camera Streaming, and WASD Guide"
-type: guide
-status: verified
-created: 2026-11-19
-updated: 2026-11-19
-course: Robotics
-course_code: CSIE5047
-semester: 2026-fall
-team: 2
-tags: [robotics, jetauto-pro, slam, gmapping, lidar, usb-cam, orbbec, web-video-server, teleop]
-sources:
-  - "[[START-HERE|Teammate Quick-Start Guide]]"
-  - "[[README|JetAuto Pro Audit Hub]]"
-  - "[[teleoperation-and-motor-control|Teleoperation and Motor Control Guide]]"
-  - "[[2026-11-14-team-handover|Session Handover Report & Nov 19 Addendum]]"
----
-
-# Hiwonder JetAuto Pro Manual Gmapping SLAM, Dual Camera Streaming, and WASD Guide
+﻿# Hiwonder JetAuto Pro Manual Gmapping SLAM, Dual Camera Streaming, and WASD Guide
 
 This field runbook documents the verified end-to-end procedure for running manual `slam_gmapping` mapping on the Hiwonder JetAuto Pro while streaming live camera feeds to a laptop browser and driving with laptop WASD controls.
 
@@ -31,10 +12,10 @@ During the November 19, 2026 lab session in Yongling Building Room 412, Team 2 v
 | :--- | :---: | :--- |
 | **USB Topology & Symlinks** | `WORKING` | `/dev/lidar -> ttyUSB0` (`1-2.3.4:1.0` matched `lidar.rules`), `/dev/rrc -> ttyACM1`, `/dev/usb_cam -> video0`, Orbbec Astra (`2bc5:050f` & `2bc5:060f` on `1-2.4`). |
 | **RPLIDAR A1 (`rplidarNode`)** | `WORKING` | `A1M8`, FW `1.29`, Hardware Rev `7`, Boost mode `8 kHz` / `10.0 Hz`, publishing `/scan_raw` and `/scan`. |
-| **Wrist RGB Camera (`/usb_cam`)** | `WORKING` | `640×480` YUYV publishing `/usb_cam/image_raw` at `~22.7 Hz`. |
-| **Orbbec Astra Pro Plus (`/depth_cam`)** | `WORKING` | RGB (`640×480`) publishing `/depth_cam/rgb/image_raw` at `~30.1 Hz`; Depth (`640×480`) publishing `/depth_cam/depth/image_raw` at `~30.3 Hz`. |
+| **Wrist RGB Camera (`/usb_cam`)** | `WORKING` | `640Ã—480` YUYV publishing `/usb_cam/image_raw` at `~22.7 Hz`. |
+| **Orbbec Astra Pro Plus (`/depth_cam`)** | `WORKING` | RGB (`640Ã—480`) publishing `/depth_cam/rgb/image_raw` at `~30.1 Hz`; Depth (`640Ã—480`) publishing `/depth_cam/depth/image_raw` at `~30.3 Hz`. |
 | **Browser Video Stream (`web_video_server`)** | `WORKING` | Port `8080` serving MJPEG streams cleanly while `slam_gmapping` runs (`~1.5 GB` RAM free of `3,955 MB`). |
-| **Floor Mapping & Saved Maps** | `WORKING` | Saved `team2_floor_test.{pgm,yaml}` (`640×416 @ 0.050 m/pix`) and `team2_floor_test2.{pgm,yaml}` to `/home/jetauto/team2_ws/maps/`. |
+| **Floor Mapping & Saved Maps** | `WORKING` | Saved `team2_floor_test.{pgm,yaml}` (`640Ã—416 @ 0.050 m/pix`) and `team2_floor_test2.{pgm,yaml}` to `/home/jetauto/team2_ws/maps/`. |
 
 ---
 
@@ -98,7 +79,7 @@ Open any of these URLs in Chrome/Edge on your laptop (`type=mjpeg&quality=50` pr
 > [!NOTE]
 > All USB 2.0 devices (wrist camera, Orbbec Astra, RPLIDAR, STM32) share a single `480 Mbps` root hub (`Bus 01.Port 1`). Keep only the stream(s) you need open so USB 2.0 bandwidth stays clear.
 
-### Step 4 (Terminal 3 — Optional): View Live Map in RViz on the Jetson Screen
+### Step 4 (Terminal 3 â€” Optional): View Live Map in RViz on the Jetson Screen
 
 To display the live `slam_gmapping` map on the robot's rear 7-inch HDMI screen, open **Terminal 3** and run:
 
@@ -117,7 +98,7 @@ ssh -t jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; rosrun jetauto_peripherals t
 ```
 
 > [!CAUTION]
-> **Supervised use only — `w` and `s` latch velocity.** Releasing `w` (`+0.20 m/s`) or `s` (`-0.20 m/s`) zeros angular velocity only; linear velocity stays active. Pressing `s` drives **backward** rather than stopping. Tap `a` or `d` to zero linear velocity while turning, or press **`Ctrl+C`** to publish a zero `Twist` and exit. Keep a spotter at the physical power switch at all times.
+> **Supervised use only â€” `w` and `s` latch velocity.** Releasing `w` (`+0.20 m/s`) or `s` (`-0.20 m/s`) zeros angular velocity only; linear velocity stays active. Pressing `s` drives **backward** rather than stopping. Tap `a` or `d` to zero linear velocity while turning, or press **`Ctrl+C`** to publish a zero `Twist` and exit. Keep a spotter at the physical power switch at all times.
 
 ### Step 6 (Terminal 5): Save the Map to `/home/jetauto/team2_ws/maps/`
 

@@ -1,23 +1,4 @@
----
-id: GUIDE-JETAUTO-PRO-MONDAY-RUNBOOK-20261127
-title: "Monday Lab Test Plan, Nov 26 Incident Record, and Integrated SLAM + Garment Pick Runbook"
-type: guide
-status: ready-for-lab-test
-created: 2026-11-27
-updated: 2026-11-30
-course: Robotics
-course_code: CSIE5047
-semester: 2026-fall
-team: 2
-tags: [robotics, jetauto-pro, slam, patrol, garment-pick, macros, runbook, lidar, ros1]
-sources:
-  - "[[START-HERE|Teammate Quick-Start Guide]]"
-  - "[[slam-mapping-and-camera-streaming-guide|Manual Gmapping SLAM and Streaming Guide]]"
-  - "[[sensors-and-diagnostics|Sensor Forensics and Diagnostics]]"
-  - "[[README|JetAuto Pro Audit Hub]]"
----
-
-# Monday Lab Test Plan and Integrated SLAM + Garment Pick Runbook
+﻿# Monday Lab Test Plan and Integrated SLAM + Garment Pick Runbook
 
 This runbook records what failed during the November 26, 2026 lab session, explains how the customized scripts fix each failure mode, and lays out the exact Monday test sequence from LiDAR bring-up through integrated autonomous SLAM mapping and garment pickup.
 
@@ -36,7 +17,7 @@ SHA-256 hashes confirm that all three reference archives exported from JetAuto m
 
 ### 1.2 Hardware Failures Blocking Tests on November 26 (`10.58.70.240`)
 
-1. **RPLIDAR A1 Died on Launch (`code: 80008004`, `exit code 255`) — Blocked Vinay's Patrol Code:**
+1. **RPLIDAR A1 Died on Launch (`code: 80008004`, `exit code 255`) â€” Blocked Vinay's Patrol Code:**
    - Launching `jetauto_robot.launch` logged `Error, unexpected error, code: 80008004` (`[rplidarNode-9] process has died [pid 17099, exit code 255]`).
    - `/dev/lidar` was missing because the internal USB hub enumerated under port `1-2.4` (`1-2.4.4` and `1-2.4.1.1`) rather than `1-2.3.4:1.0`, which `/etc/udev/rules.d/lidar.rules` requires for `/dev/lidar`.
    - Because Vinay's `jetpatrol` blocks on `/amcl_pose` and aborts if `/scan` is older than `2 s`, autonomous patrol and exploration could not run until LiDAR enumeration is restored.
@@ -47,10 +28,10 @@ SHA-256 hashes confirm that all three reference archives exported from JetAuto m
 
 3. **Live Run Failure in Teammate's `team2_garment_pick.py` (`[grab]` Hung 39 s With Idle Arm):**
    - **False wrist trigger:** `find_wrist()` locked onto a top-edge light pixel blob (`(277, 19)`) because the filter only discarded top-corner boxes (`y == 0 and (x == 0 or x + bw == w)`), missing top-center objects.
-   - **Mecanum stiction stall:** Factory `automatic_pick.py` tightens `d_x`/`d_y` from `10 px` to `5 px` for 11 consecutive frames (`count_stop` 10→20) using `P = 0.0028` / `0.003`. Near target, those velocity outputs fall below Mecanum static friction, leaving the robot stationary at `[grab] factory approach to stop pixel [333, 387]` without ever setting `ap.pick = True`.
+   - **Mecanum stiction stall:** Factory `automatic_pick.py` tightens `d_x`/`d_y` from `10 px` to `5 px` for 11 consecutive frames (`count_stop` 10â†’20) using `P = 0.0028` / `0.003`. Near target, those velocity outputs fall below Mecanum static friction, leaving the robot stationary at `[grab] factory approach to stop pixel [333, 387]` without ever setting `ap.pick = True`.
    - **Up-close wrist ring dropout:** `find_wrist()` sampled the floor color dynamically from the bottom/side frame borders. When a garment fills the close-up view, the border turns into cloth color and detection drops to `None`.
    - **Block-height grab & 0 ms duration bug:** Factory `action_thread()` descends to `z = 5.5 cm` (too high for flat fabric) and passes `0.5 s` / `0.3 s` to `set_servos()`, which `hiwonder_servo_io.py` truncates via `int(duration)` to `0 ms`.
-   - **Blind depth stop:** `NEAR_MM = 350 mm` falls below the Orbbec Astra Pro Plus `0.6–8.0 m` structured-light minimum range (`645 mm` observed on Nov 24), so close obstacles read as `0` and never trigger the pause.
+   - **Blind depth stop:** `NEAR_MM = 350 mm` falls below the Orbbec Astra Pro Plus `0.6â€“8.0 m` structured-light minimum range (`645 mm` observed on Nov 24), so close obstacles read as `0` and never trigger the pause.
 
 ---
 
@@ -75,8 +56,8 @@ flowchart TD
 ```
 
 ### Files Deployed in `team2_clothes_sorting/`
-- **[team2_garment_pick.py](file:///D:/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/team2_garment_pick.py):** Standalone Orbbec + wrist garment approach and pick node (no `automatic_pick.py` import). Uses startup frozen wrist floor LAB calibration, rejects `y <= 5` / `cy < 70` wrist false triggers, enforces min `0.06 m/s` / `0.18 rad/s` approach speeds against Mecanum stiction, widens settle window to `28×24 px`, enforces integer `>= 1 s` servo durations, and uses `680 mm` Orbbec depth + `/scan` obstacle guards.
-- **[team2_garment_macro_backup.py](file:///D:/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/team2_garment_macro_backup.py):** Fallback controller combining live dual-camera detection with your verified `t` (`TAKE & CARRY RIGHT`: `POSE_DOWN_JOINTS` → grip `700` → `POSE_UP_JOINTS` → `J1=150`) and `y` (`DROP & RESET`: center → `POSE_BASKET_DROP_JOINTS` → open `200` → `ID4=290` compact) macros. Supports interactive `ssh -t` (`w/s/a/d`, `g` auto-nudge, `t`, `y`) and `--auto-approach`.
+- **[team2_garment_pick.py](file:///D:/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/team2_garment_pick.py):** Standalone Orbbec + wrist garment approach and pick node (no `automatic_pick.py` import). Uses startup frozen wrist floor LAB calibration, rejects `y <= 5` / `cy < 70` wrist false triggers, enforces min `0.06 m/s` / `0.18 rad/s` approach speeds against Mecanum stiction, widens settle window to `28Ã—24 px`, enforces integer `>= 1 s` servo durations, and uses `680 mm` Orbbec depth + `/scan` obstacle guards.
+- **[team2_garment_macro_backup.py](file:///D:/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/team2_garment_macro_backup.py):** Fallback controller combining live dual-camera detection with your verified `t` (`TAKE & CARRY RIGHT`: `POSE_DOWN_JOINTS` â†’ grip `700` â†’ `POSE_UP_JOINTS` â†’ `J1=150`) and `y` (`DROP & RESET`: center â†’ `POSE_BASKET_DROP_JOINTS` â†’ open `200` â†’ `ID4=290` compact) macros. Supports interactive `ssh -t` (`w/s/a/d`, `g` auto-nudge, `t`, `y`) and `--auto-approach`.
 - **[team2_autonomous_mission/](file:///D:/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/team2_autonomous_mission/):** Overlay ROS 1 Catkin package integrating Vinay's exploration/patrol code ([team2_mission.py](file:///D:/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/team2_autonomous_mission/scripts/team2_mission.py)), safe polygon footprint overrides ([safe_footprint_override.yaml](file:///D:/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/team2_autonomous_mission/config/safe_footprint_override.yaml): `[[-0.18,-0.14],[-0.18,0.14],[0.18,0.14],[0.18,-0.14]]`, TEB `min_obstacle_dist: 0.18 m` replacing vendor `robot_radius: 0.05 m`), and canonical `move_base` goal cancellation before visual pick. Includes a pure-NumPy fallback in `route()` if `scipy` is absent.
 
 ---
@@ -140,7 +121,7 @@ ssh jetauto@10.217.210.240 "zsh -c 'source ~/.zshrc; timeout 5 rostopic hz /scan
 ### Stage 2: Standalone `team2_garment_pick.py`
 Open **one** browser tab: `http://10.217.210.240:8080/stream_viewer?topic=/team2_garment_pick/image_result`.
 
-1. **Dry run first (`--no-drive`):** Place a bunched shirt ~1.3 m ahead (no baskets/shoes in frame), then slide it to the pickup spot under the wrist camera to verify the green box enters the magenta `[333±28, 310±24]` rectangle:
+1. **Dry run first (`--no-drive`):** Place a bunched shirt ~1.3 m ahead (no baskets/shoes in frame), then slide it to the pickup spot under the wrist camera to verify the green box enters the magenta `[333Â±28, 310Â±24]` rectangle:
    ```powershell
    ssh -t jetauto@10.217.210.240 "zsh -c 'source ~/.zshrc; python3 /home/jetauto/team2_ws/scripts/team2_garment_pick.py --no-drive'"
    ```
@@ -181,7 +162,7 @@ Press `Ctrl+C` in Terminals 1 and 2 first (`team2_mission.py` launches its own `
    ssh -t jetauto@10.217.210.240 "zsh -c 'source ~/.zshrc; source ~/team2_ws/devel/setup.zsh; rosrun team2_autonomous_mission team2_mission.py patrol-pick lab_test --pose 0 0 0 --clearance 0.35 --loops 1 --pick-mode macro-t'"
    ```
 
-### Stage 5: Final Monday Target — Autonomous SLAM Explore + Garment Pick
+### Stage 5: Final Monday Target â€” Autonomous SLAM Explore + Garment Pick
 Physically enclose the floor test area (cardboard/boards/chairs closing open corridor exits so `explore_lite` frontiers remain bounded), leave one garment in the room, and run:
 
 ```powershell
