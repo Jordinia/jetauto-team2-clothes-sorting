@@ -192,6 +192,129 @@ def _resolve_tf_chain(edges, source_frame, target_frame):
     return None
 
 
+def tf_to_yaw(tf_tuple):
+    """Extract planar yaw (rad) from `(tx, ty, tz, qx, qy, qz, qw)`."""
+    _, _, _, qx, qy, qz, qw = tf_tuple
+    return math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+
+
+def build_arena_mask(grid, resolution, start_rc, wall_margin=0.20):
+    """Build boolean mask of free cells inside the arena reachable from `start_rc`, eroded from walls."""
+    free = grid == 0
+    free_comp = _connected_component_mask(free, start_rc)
+    if free_comp is None:
+        return None
+    if wall_margin <= 0.0:
+        return free_comp
+    safe_all = _safe_clearance_mask(free, resolution, wall_margin) & free_comp
+    seed = start_rc
+    if not safe_all[seed]:
+        ys, xs = np.where(safe_all)
+        if not ys.size:
+            return free_comp
+        idx = int(np.argmin((ys - start_rc[0]) ** 2 + (xs - start_rc[1]) ** 2))
+        seed = (int(ys[idx]), int(xs[idx]))
+    comp = _connected_component_mask(safe_all, seed)
+    return comp if comp is not None else free_comp
+
+
+def is_in_arena(arena_mask, origin_x, origin_y, resolution, robot_x, robot_y, robot_yaw, ahead_m, bearing):
+    """Return True if projected `(ahead_m, bearing)` lands inside `arena_mask` in `map` frame."""
+    if arena_mask is None or ahead_m is None or ahead_m <= 0.0:
+        return True
+    theta = robot_yaw + bearing
+    wx = robot_x + ahead_m * math.cos(theta)
+    wy = robot_y + ahead_m * math.sin(theta)
+    ix = int(math.floor((wx - origin_x) / resolution))
+    iy = int(math.floor((wy - origin_y) / resolution))
+    h, w = arena_mask.shape
+    if not (0 <= iy < h and 0 <= ix < w):
+        return False
+    return bool(arena_mask[iy, ix])
+
+
+def waypoint_yaws(points, origin_x, origin_y, resolution):
+    """Compute smooth path-tangent yaws pointing from each waypoint toward the next."""
+    if not points:
+        return []
+    yaws = []
+    last_yaw = 0.0
+    for idx, (iy, ix) in enumerate(points):
+        if idx + 1 < len(points):
+            ny, nx = points[idx + 1]
+            dx = (nx - ix) * resolution
+            dy = (ny - iy) * resolution
+            if abs(dx) > 1e-6 or abs(dy) > 1e-6:
+                last_yaw = math.atan2(dy, dx)
+        yaws.append(last_yaw)
+    return yaws
+
+
+class TemporalGarmentGate:
+    """Require spatially consistent consecutive Orbbec or wrist detections before interrupting nav."""
+
+    def __init__(self, orb_hits_req=ORBBEC_INTERRUPT_HITS, wri_hits_req=WRIST_INTERRUPT_HITS, max_dx=70.0, max_dy=45.0):
+        self.orb_hits_req = int(orb_hits_req)
+        self.wri_hits_req = int(wri_hits_req)
+        self.max_dx = float(max_dx)
+        self.max_dy = float(max_dy)
+        self.orb_hits = 0
+        self.wri_hits = 0
+        self.prev_orb = None
+
+    def reset(self):
+        self.orb_hits = 0
+        self.wri_hits = 0
+        self.prev_orb = None
+
+    def update(self, g_o, g_w):
+        if g_o is None:
+            self.orb_hits = 0
+            self.prev_orb = None
+        else:
+            if (
+                self.prev_orb is not None
+                and g_o["color"] == self.prev_orb["color"]
+                and abs(g_o["cx"] - self.prev_orb["cx"]) <= self.max_dx
+                and abs(g_o["cy"] - self.prev_orb["cy"]) <= self.max_dy
+            ):
+                self.orb_hits += 1
+            else:
+                self.orb_hits = 1
+            self.prev_orb = g_o
+
+        self.wri_hits = self.wri_hits + 1 if g_w is not None else 0
+        return (self.orb_hits >= self.orb_hits_req) or (self.wri_hits >= self.wri_hits_req)
+
+
+def _stop_process_tree(proc):
+    """Gracefully stop a process group started with start_new_session=True."""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGINT)
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=8)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+def _lookup_tf_blocking(tf_edges, tf_lock, rospy, source="map", target="base_footprint", timeout_s=5.0):
+    tf_res = None
+    tf_end = time.monotonic() + timeout_s
+    while tf_res is None and time.monotonic() < tf_end and not rospy.is_shutdown():
+        with tf_lock:
+            tf_res = _resolve_tf_chain(tf_edges, source, target)
+        if tf_res is None:
+            time.sleep(0.05)
+    return tf_res
+
+
 def _save_slam_map(prefix):
     subprocess.run(
         ["rosrun", "map_server", "map_saver", "-f", str(prefix), "map:=/map"],
@@ -200,8 +323,55 @@ def _save_slam_map(prefix):
     )
 
 
-def _run_approach_and_pick(args, gp, gmb, rospy, latest, latest_lock, joints_pub, cmd_pub, debug_pub, state, wrist_floor_lab, Image, Twist):
+def _publish_overlay(cv2, debug_pub, Image, orb, wrist, g_o, g_w, orb_title, wri_title, note, orb_rej=None, stop_box=None):
+    """Publish compact 640x240 side-by-side Orbbec + wrist overlay on ~image_result."""
+    gp_draw_orb = orb_title[0](orb, g_o, orb_title[1])
+    if orb_rej is not None and len(orb_title) > 2 and orb_title[2] is not None:
+        orb_title[2](gp_draw_orb, orb_rej)
+    w_vis = orb_title[0](wrist, g_w, wri_title)
+    if stop_box is not None:
+        sx, sy, tol_x, tol_y = stop_box
+        cv2.rectangle(w_vis, (sx - tol_x, sy - tol_y), (sx + tol_x, sy + tol_y), (255, 0, 255), 2)
+        cv2.drawMarker(w_vis, (sx, sy), (255, 0, 255), cv2.MARKER_CROSS, 16, 2)
+    vis = np.hstack((gp_draw_orb, w_vis))
+    if note:
+        cv2.putText(vis, note[:64], (8, 470), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (0, 255, 255), 2)
+    vis = cv2.resize(vis, (640, 240), interpolation=cv2.INTER_AREA)
+    debug_pub.publish(Image(height=240, width=640, encoding="bgr8", step=640 * 3, data=vis.tobytes()))
+
+
+def _move_to_pose(client, MoveBaseGoal, GoalStatus, rospy, x, y, yaw, timeout_s, scan_time=None):
+    """Navigate with move_base to `(x, y, yaw)` in map frame; return True on success."""
+    goal = MoveBaseGoal()
+    goal.target_pose.header.frame_id = "map"
+    goal.target_pose.header.stamp = rospy.Time.now()
+    goal.target_pose.pose.position.x = float(x)
+    goal.target_pose.pose.position.y = float(y)
+    goal.target_pose.pose.orientation.z = math.sin(float(yaw) / 2.0)
+    goal.target_pose.pose.orientation.w = math.cos(float(yaw) / 2.0)
+    client.send_goal(goal)
+    deadline = time.monotonic() + float(timeout_s)
+    while not client.wait_for_result(rospy.Duration(0.25)):
+        if rospy.is_shutdown():
+            client.cancel_goal()
+            return False
+        if scan_time is not None and scan_time[0] > 0.0 and (time.monotonic() - scan_time[0]) > 4.0:
+            client.cancel_goal()
+            raise RuntimeError("LiDAR data stale during return transit")
+        if time.monotonic() > deadline:
+            client.cancel_goal()
+            client.wait_for_result(rospy.Duration(2.0))
+            return False
+    return client.get_state() == GoalStatus.SUCCEEDED
+
+
+def _run_approach_and_pick(
+    args, gp, gmb, rospy, latest, latest_lock, joints_pub, cmd_pub, debug_pub, state,
+    wrist_floor_lab, Image, Twist, orb_floor_lab=None, arena_ctx=None, search_timeout=None
+):
     """Take exclusive cmd_vel ownership after move_base stops and execute garment pick."""
+    import cv2
+
     stop_px = (
         tuple(int(v.strip()) for v in args.stop_pixel.split(","))
         if args.stop_pixel
@@ -210,6 +380,7 @@ def _run_approach_and_pick(args, gp, gmb, rospy, latest, latest_lock, joints_pub
     grip_pulse = gp.clamp(args.grip, gp.GRIPPER_MIN, gp.GRIPPER_MAX)
     pick_pose = gp.PICK_POSES[args.pick_reach]
     carry_pose = gp.CARRY_POSES["high"]
+    max_search_s = float(search_timeout) if search_timeout is not None else gp.SEARCH_TIMEOUT_S
 
     def stop_wheels():
         for _ in range(5):
@@ -268,6 +439,7 @@ def _run_approach_and_pick(args, gp, gmb, rospy, latest, latest_lock, joints_pub
             last_color = g_w["color"]
         wrist_hits = wrist_hits + 1 if g_w is not None else 0
         g_o = None
+        orb_rej = []
         note = ""
 
         if phase == "search":
@@ -278,7 +450,16 @@ def _run_approach_and_pick(args, gp, gmb, rospy, latest, latest_lock, joints_pub
                 settle_hits = 0
                 wrist_lost = 0
             else:
-                g_o = gp.find_orbbec(orb, depth)
+                g_o, orb_rej = gp.find_orbbec(orb, depth, floor_lab=orb_floor_lab, edge_margin=6, return_debug=True)
+                if g_o is not None and arena_ctx is not None and g_o.get("ahead_m") is not None:
+                    a_mask, ox, oy, a_res, tf_edges, tf_lock = arena_ctx
+                    with tf_lock:
+                        tf_cur = _resolve_tf_chain(tf_edges, "map", "base_footprint")
+                    if tf_cur is not None and not is_in_arena(
+                        a_mask, ox, oy, a_res, tf_cur[0], tf_cur[1], tf_to_yaw(tf_cur), g_o["ahead_m"], g_o["bearing"]
+                    ):
+                        orb_rej.append((g_o["box"], "out-map"))
+                        g_o = None
                 if g_o is not None:
                     b = g_o["bearing"]
                     last_orb = (g_o, time.time())
@@ -297,7 +478,7 @@ def _run_approach_and_pick(args, gp, gmb, rospy, latest, latest_lock, joints_pub
                 else:
                     drive(0.0, 0.0)
                     note = "lost garment during approach"
-                if (time.time() - t0) > gp.SEARCH_TIMEOUT_S and not args.no_drive_pick:
+                if (time.time() - t0) > max_search_s and not args.no_drive_pick:
                     stop_wheels()
                     return False
         else:
@@ -336,15 +517,12 @@ def _run_approach_and_pick(args, gp, gmb, rospy, latest, latest_lock, joints_pub
                 stop_wheels()
                 return False
 
-        import cv2
-        w_vis = gp.draw(wrist, g_w, "wrist")
         sx, sy = stop_px
-        cv2.rectangle(w_vis, (sx - args.tol_x, sy - args.tol_y), (sx + args.tol_x, sy + args.tol_y), (255, 0, 255), 2)
-        cv2.drawMarker(w_vis, (sx, sy), (255, 0, 255), cv2.MARKER_CROSS, 16, 2)
-        vis = np.hstack((gp.draw(orb, g_o, "Orbbec [pick]"), w_vis))
-        cv2.putText(vis, note, (8, 470), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
-        vis = cv2.resize(vis, (640, 240), interpolation=cv2.INTER_AREA)
-        debug_pub.publish(Image(height=240, width=640, encoding="bgr8", step=640 * 3, data=vis.tobytes()))
+        _publish_overlay(
+            cv2, debug_pub, Image, orb, wrist, g_o, g_w,
+            (gp.draw, "Orbbec [pick]", gp.draw_rejects), "wrist [pick]", note,
+            orb_rej=orb_rej, stop_box=(sx, sy, args.tol_x, args.tol_y),
+        )
 
         if (time.time() - last_log) > 1.0:
             print("[PICK:%s] %s" % (phase, note), flush=True)
@@ -355,12 +533,146 @@ def _run_approach_and_pick(args, gp, gmb, rospy, latest, latest_lock, joints_pub
     return False
 
 
+def _run_patrol_loop(
+    args, gp, gmb, rospy, cv2, client, plan_srv, MoveBaseGoal, GoalStatus, PoseStamped, Image, Twist,
+    grid, x0, y0, res, start_rc, joints_pub, cmd_pub, debug_pub, latest, latest_lock, state, scan_time,
+    tf_edges, tf_lock, wrist_floor_lab, orb_floor_lab
+):
+    """Execute looping serpentine waypoint patrol with arena-gated garment interrupt and pickup."""
+    points = route(grid, res, start_rc, args.clearance, args.spacing)
+    yaws = waypoint_yaws(points, x0, y0, res)
+    arena_mask = build_arena_mask(grid, res, start_rc, args.arena_margin)
+    arena_ctx = (arena_mask, x0, y0, res, tf_edges, tf_lock)
+    print("[PATROL-PICK] Generated %d patrol waypoints (loops=%s)" % (len(points), "inf" if args.loops == 0 else args.loops), flush=True)
+
+    gate = TemporalGarmentGate()
+    cooldown_until = [0.0]
+
+    def check_interrupt():
+        if args.no_pick or time.monotonic() < cooldown_until[0]:
+            if not args.no_pick:
+                with latest_lock:
+                    orb_m = latest.get(gp.ORB_RGB)
+                    wri_m = latest.get(gp.WRIST)
+                if orb_m is not None and wri_m is not None:
+                    orb = gp.ros_image_to_bgr(orb_m)
+                    wrist = gp.ros_image_to_bgr(wri_m)
+                    if orb is not None and wrist is not None:
+                        _publish_overlay(cv2, debug_pub, Image, orb, wrist, None, None, (gp.draw, "Orbbec [cooldown]"), "wrist [cooldown]", "cooldown")
+            return False
+        with latest_lock:
+            orb_m = latest.get(gp.ORB_RGB)
+            dep_m = latest.get(gp.ORB_DEPTH)
+            wri_m = latest.get(gp.WRIST)
+        if orb_m is None or dep_m is None or wri_m is None:
+            return False
+        orb = gp.ros_image_to_bgr(orb_m)
+        wrist = gp.ros_image_to_bgr(wri_m)
+        depth = gp.ros_depth_to_m(dep_m)
+        if orb is None or wrist is None or depth is None:
+            return False
+
+        g_o, orb_rej = gp.find_orbbec(orb, depth, floor_lab=orb_floor_lab, edge_margin=6, return_debug=True)
+        if g_o is not None and g_o.get("ahead_m") is not None:
+            with tf_lock:
+                tf_cur = _resolve_tf_chain(tf_edges, "map", "base_footprint")
+            if tf_cur is not None and not is_in_arena(
+                arena_mask, x0, y0, res, tf_cur[0], tf_cur[1], tf_to_yaw(tf_cur), g_o["ahead_m"], g_o["bearing"]
+            ):
+                orb_rej.append((g_o["box"], "out-map"))
+                g_o = None
+        g_w = gp.find_wrist(wrist, floor_lab=wrist_floor_lab, min_y=gp.WRIST_MIN_Y)
+        triggered = gate.update(g_o, g_w)
+        note = "patrol orb=%d/%d wri=%d/%d" % (gate.orb_hits, gate.orb_hits_req, gate.wri_hits, gate.wri_hits_req)
+        _publish_overlay(cv2, debug_pub, Image, orb, wrist, g_o, g_w, (gp.draw, "Orbbec [patrol]", gp.draw_rejects), "wrist [patrol]", note, orb_rej=orb_rej)
+        return triggered
+
+    cycle = 0
+    while not rospy.is_shutdown() and (args.loops == 0 or cycle < args.loops):
+        reached = 0
+        for (iy, ix), wyaw in zip(points, yaws):
+            if rospy.is_shutdown():
+                break
+            tf_res = _lookup_tf_blocking(tf_edges, tf_lock, rospy, timeout_s=5.0)
+            if tf_res is None:
+                raise RuntimeError("Missing TF map->base_footprint")
+            start = PoseStamped()
+            start.header.frame_id = "map"
+            start.header.stamp = rospy.Time.now()
+            start.pose.position.x = tf_res[0]
+            start.pose.position.y = tf_res[1]
+            start.pose.position.z = tf_res[2]
+            start.pose.orientation.x = tf_res[3]
+            start.pose.orientation.y = tf_res[4]
+            start.pose.orientation.z = tf_res[5]
+            start.pose.orientation.w = tf_res[6]
+
+            goal = MoveBaseGoal()
+            goal.target_pose.header = start.header
+            goal.target_pose.pose.position.x = x0 + (ix + 0.5) * res
+            goal.target_pose.pose.position.y = y0 + (iy + 0.5) * res
+            goal.target_pose.pose.orientation.z = math.sin(wyaw / 2.0)
+            goal.target_pose.pose.orientation.w = math.cos(wyaw / 2.0)
+            if not plan_srv(start, goal.target_pose, 0.0).plan.poses:
+                continue
+            if time.monotonic() - scan_time[0] > 2.0:
+                raise RuntimeError("LiDAR data stale")
+
+            client.send_goal(goal)
+            g_deadline = time.monotonic() + args.timeout
+            interrupted = False
+            while not client.wait_for_result(rospy.Duration(0.2)):
+                if time.monotonic() - scan_time[0] > 2.0:
+                    raise RuntimeError("LiDAR data stale")
+                if check_interrupt():
+                    print("[PATROL-PICK] Garment spotted! Cancelling goal & grabbing...", flush=True)
+                    client.cancel_goal()
+                    if not client.wait_for_result(rospy.Duration(3.0)):
+                        client.cancel_all_goals()
+                    picked = _run_approach_and_pick(
+                        args, gp, gmb, rospy, latest, latest_lock, joints_pub, cmd_pub, debug_pub, state,
+                        wrist_floor_lab, Image, Twist, orb_floor_lab=orb_floor_lab, arena_ctx=arena_ctx,
+                        search_timeout=args.pick_search_timeout,
+                    )
+                    print("[PATROL-PICK] Pick result=%s" % picked, flush=True)
+                    if picked:
+                        if args.return_after_pick:
+                            print("[PATROL-PICK] Returning to (0, 0) carrying garment...", flush=True)
+                            _move_to_pose(client, MoveBaseGoal, GoalStatus, rospy, 0.0, 0.0, 0.0, args.timeout, scan_time)
+                        if not args.continue_after_pick:
+                            return
+                    else:
+                        print("[PATROL-PICK] Resetting observe pose and resuming patrol...", flush=True)
+                        gp.send_arm_pose(joints_pub, gmb.J1_CENTER, gmb.POSE_OBSERVE_WRIST, gmb.GRIPPER_MIN, 2)
+                        time.sleep(2.2)
+                    gate.reset()
+                    cooldown_until[0] = time.monotonic() + 2.5
+                    interrupted = True
+                    break
+                if time.monotonic() > g_deadline:
+                    client.cancel_goal()
+                    break
+
+            if interrupted:
+                continue
+            if client.get_state() == GoalStatus.SUCCEEDED:
+                reached += 1
+            else:
+                client.cancel_goal()
+                client.wait_for_result(rospy.Duration(3.0))
+
+        if not reached and not args.continue_after_pick and args.loops != 0:
+            raise RuntimeError("No patrol goals reached")
+        cycle += 1
+        print("[PATROL-PICK] Cycle %d reached %d of %d" % (cycle, reached, len(points)), flush=True)
+
+
 def self_check():
     import xml.etree.ElementTree as ET
 
     pkg_dir = Path(__file__).resolve().parent.parent
     gp, gmb = _load_team2_modules()
-    assert hasattr(gp, "find_orbbec") and hasattr(gp, "find_wrist")
+    assert hasattr(gp, "find_orbbec") and hasattr(gp, "find_wrist") and hasattr(gp, "draw_rejects")
     assert hasattr(gmb, "macro_take_and_carry_right")
 
     # Test route() on a 40x40 synthetic map with central obstacle block
@@ -368,7 +680,6 @@ def self_check():
     grid[15:25, 18:22] = 100
     pts = route(grid, 0.05, (4, 4), clearance=0.20, spacing=0.35)
     assert len(pts) > 5, pts
-    # Confirm serpentine alternation across y rows
     step = max(1, round(0.35 / 0.05))
     ys = sorted({y for y, _ in pts})
     assert len(ys) >= 2
@@ -387,8 +698,26 @@ def self_check():
     assert failed, "Expected RuntimeError inside obstacle cell"
     assert len(route(grid, 0.05, (16, 17), clearance=0.20, spacing=0.35)) > 5
 
+    # Validate build_arena_mask(), is_in_arena(), waypoint_yaws(), and TemporalGarmentGate
+    arena = build_arena_mask(grid, 0.05, (4, 4), wall_margin=0.15)
+    assert arena is not None and arena[4, 4] and not arena[18, 20]
+    assert is_in_arena(arena, 0.0, 0.0, 0.05, 0.25, 0.25, 0.0, 0.20, 0.0)
+    assert not is_in_arena(arena, 0.0, 0.0, 0.05, 0.25, 0.25, 0.0, 5.0, 0.0)
+    wy = waypoint_yaws([(4, 4), (4, 11), (11, 11), (11, 4)], 0.0, 0.0, 0.05)
+    assert abs(wy[0] - 0.0) < 1e-6 and abs(wy[1] - math.pi / 2.0) < 1e-6 and abs(abs(wy[2]) - math.pi) < 1e-6, wy
+
+    gate = TemporalGarmentGate(orb_hits_req=4, wri_hits_req=3, max_dx=70.0, max_dy=45.0)
+    assert not gate.update({"cx": 100, "cy": 380, "color": "light"}, None)
+    assert not gate.update({"cx": 420, "cy": 380, "color": "light"}, None)
+    assert gate.orb_hits == 1
+    for dx in (0, 8, -5):
+        trig = gate.update({"cx": 420 + dx, "cy": 380, "color": "light"}, None)
+    assert trig and gate.orb_hits == 4
+    gate.reset()
+    assert gate.orb_hits == 0 and gate.wri_hits == 0
+
     # Validate XML files and YAML config syntax
-    for rel in ("package.xml", "launch/explore_and_pick.launch", "launch/patrol_and_pick.launch"):
+    for rel in ("package.xml", "launch/slam_patrol.launch", "launch/explore_only.launch", "launch/explore_and_pick.launch", "launch/patrol_and_pick.launch"):
         ET.parse(str(pkg_dir / rel))
 
     yaml_text = (pkg_dir / "config/safe_footprint_override.yaml").read_text(encoding="utf-8")
@@ -400,7 +729,7 @@ def self_check():
     except ImportError:
         assert "TebLocalPlannerROS:" in yaml_text and "footprint:" in yaml_text
 
-    # Validate pure-Python TF chain composition (map -> odom rotated +90 deg -> base_footprint +2m x)
+    # Validate pure-Python TF chain composition + tf_to_yaw
     s45 = math.sin(math.pi / 4.0)
     c45 = math.cos(math.pi / 4.0)
     tf_map = {
@@ -414,6 +743,7 @@ def self_check():
     )
     assert res_tf is not None
     assert abs(res_tf[0] - 1.0) < 1e-6 and abs(res_tf[1] - 2.0) < 1e-6 and abs(res_tf[5] - s45) < 1e-6, res_tf
+    assert abs(tf_to_yaw(res_tf) - math.pi / 2.0) < 1e-6
     assert _resolve_tf_chain({}, "map", "base_footprint") is None
 
     print("team2_mission self-check ok")
@@ -422,24 +752,41 @@ def self_check():
 def parse_args():
     p = argparse.ArgumentParser(description="Team 2 integrated SLAM explore / AMCL patrol + garment pick controller")
     p.add_argument("--self-check", action="store_true", help="Run offline unit checks and exit")
-    p.add_argument("command", nargs="?", choices=["explore-pick", "patrol-pick", "save", "stop", "maps"], default="explore-pick")
-    p.add_argument("name", nargs="?", default="room1")
+    p.add_argument("command", nargs="?", choices=["auto", "explore-pick", "patrol-pick", "finish-map", "save", "stop", "maps"], default="auto")
+    p.add_argument("name", nargs="?", default="arena1")
     p.add_argument("--sim", action="store_true")
-    p.add_argument("--loops", type=int, default=1, help="Patrol loops (0 = infinite, default: 1)")
-    p.add_argument("--spacing", type=float, default=0.65, help="Patrol grid spacing m (default: 0.65)")
-    p.add_argument("--clearance", type=float, default=0.32, help="Patrol obstacle clearance m (default: 0.32)")
-    p.add_argument("--timeout", type=float, default=90.0, help="Per-waypoint move_base timeout s (default: 90)")
+    p.add_argument("--loops", type=int, default=None, help="Patrol loops (0 = infinite; default: 0 for auto, 1 for patrol-pick)")
+    p.add_argument("--spacing", type=float, default=0.50, help="Patrol grid spacing m (default: 0.50)")
+    p.add_argument("--clearance", type=float, default=0.35, help="Patrol obstacle clearance m (default: 0.35)")
+    p.add_argument("--timeout", type=float, default=30.0, help="Per-waypoint move_base timeout s (default: 30)")
+    p.add_argument("--start-delay", type=float, default=5.0, help="Countdown seconds before Phase 1 mapping starts moving in auto mode (default: 5)")
+    p.add_argument("--wait-enter", action="store_true", help="Wait for Enter before Phase 1 auto mapping starts")
+    p.add_argument("--explore-timeout", type=float, default=120.0, help="Max Phase 1 mapping seconds in auto mode before transitioning to patrol (default: 120)")
+    p.add_argument("--min-frontier", type=float, default=0.65, help="explore_lite min_frontier_size m for auto mode (default: 0.65)")
+    p.add_argument("--return-origin", action="store_true", help="Navigate back to (0, 0, 0) between auto mapping and patrol")
+    p.add_argument("--return-after-pick", action="store_true", help="Navigate back to (0, 0, 0) after grabbing a garment")
+    p.add_argument("--arena-margin", type=float, default=0.20, help="Inside-map wall margin m for filtering off-arena false detections (default: 0.20)")
+    p.add_argument("--pick-search-timeout", type=float, default=25.0, help="Max seconds in [pick:search] before resuming patrol (default: 25)")
+    p.add_argument("--no-web-video", action="store_true", help="Disable bundled web_video_server node")
+    p.add_argument("--rosbridge", action="store_true", help="Also launch rosbridge_websocket (:9090) for WSL2 RViz2")
     p.add_argument("--pose", nargs=3, type=float, metavar=("X", "Y", "YAW"), help="Initial map pose for patrol-pick")
     p.add_argument("--no-pick", action="store_true", help="Pure explore/patrol without garment vision interrupt")
     p.add_argument("--no-drive-pick", action="store_true", help="Cancel nav on detection but do not drive/grab")
-    p.add_argument("--pick-mode", choices=["macro-t", "auto"], default="macro-t", help="Arm grab routine on settle (default: macro-t)")
+    p.add_argument("--pick-mode", choices=["macro-t", "auto"], default="auto", help="Arm grab routine on settle (default: auto)")
     p.add_argument("--pick-reach", choices=["far", "close", "max-far"], default="far", help="Pickup pose preset (default: far)")
     p.add_argument("--stop-pixel", help="Override wrist stop pixel x,y")
     p.add_argument("--grip", type=int, default=700, help="Gripper close pulse [200..700] (default: 700)")
     p.add_argument("--tol-x", type=int, default=28, help="Wrist stop x tolerance px (default: 28)")
     p.add_argument("--tol-y", type=int, default=24, help="Wrist stop y tolerance px (default: 24)")
-    p.add_argument("--continue-after-pick", action="store_true", help="Resume remaining patrol waypoints after grab (patrol-pick)")
+    p.add_argument("--continue-after-pick", action="store_true", help="Resume remaining patrol waypoints after grab")
     return p.parse_args()
+
+
+def resolve_loops(command, loops):
+    """Resolve default patrol loop count (`0` infinite in auto mode, `1` in patrol-pick)."""
+    if loops is not None:
+        return int(loops)
+    return 0 if command == "auto" else 1
 
 
 def main():
@@ -451,12 +798,20 @@ def main():
     ROOT.mkdir(parents=True, exist_ok=True)
     if not re.fullmatch(r"[A-Za-z0-9_-]+", args.name):
         raise SystemExit("Invalid map name: %s" % args.name)
-    if min(args.spacing, args.clearance, args.timeout) <= 0 or args.loops < 0:
+    args.loops = resolve_loops(args.command, args.loops)
+    if (
+        min(args.spacing, args.clearance, args.timeout, args.explore_timeout, args.min_frontier) <= 0
+        or args.loops < 0
+        or args.start_delay < 0
+        or args.arena_margin < 0
+        or args.pick_search_timeout <= 0
+    ):
         raise SystemExit("Invalid numeric settings")
 
     prefix = ROOT / args.name
     yaml_path = prefix.with_suffix(".yaml")
     pgm_path = prefix.with_suffix(".pgm")
+    finish_flag = ROOT / "finish_map.flag"
 
     if args.command == "maps":
         print("\n".join(x.stem for x in ROOT.glob("*.yaml") if x.with_suffix(".pgm").exists()))
@@ -474,9 +829,22 @@ def main():
             os.kill(pid, signal.SIGINT)
             return
 
+    if args.command == "finish-map":
+        mode_txt = (ROOT / "mission.mode").read_text().strip() if (ROOT / "mission.mode").exists() else ""
+        if mode_txt != "auto " + args.name:
+            raise RuntimeError("finish-map requires matching active auto map name (%s)" % args.name)
+        finish_flag.write_text("1")
+        print("[AUTO] Requested finish-map transition for %s" % args.name, flush=True)
+        return
+
     if args.command == "save":
-        if (ROOT / "mission.mode").read_text().strip() != "explore-pick " + args.name:
-            raise RuntimeError("Save requires matching active explore-pick map name")
+        mode_txt = (ROOT / "mission.mode").read_text().strip() if (ROOT / "mission.mode").exists() else ""
+        if mode_txt == "auto " + args.name:
+            finish_flag.write_text("1")
+            print("[AUTO] Triggered finish-map & map save for %s" % args.name, flush=True)
+            return
+        if mode_txt != "explore-pick " + args.name:
+            raise RuntimeError("Save requires matching active explore-pick or auto map name")
         subprocess.run(["rosnode", "kill", "/explore"], check=False)
         _save_slam_map(prefix)
         return
@@ -485,9 +853,12 @@ def main():
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     (ROOT / "mission.pid").write_text(str(os.getpid()))
     (ROOT / "mission.mode").write_text(args.command + " " + args.name)
+    if finish_flag.exists():
+        finish_flag.unlink()
 
     gp, gmb = _load_team2_modules()
     child = None
+    explore_proc = None
     client = None
     cmd_pub = None
     try:
@@ -496,12 +867,24 @@ def main():
         if args.command == "patrol-pick" and (not yaml_path.exists() or not pgm_path.exists() or args.pose is None):
             raise RuntimeError("Saved map in ~/.ros/team2_mission and --pose X Y YAW required.")
 
-        launch_name = "explore_and_pick.launch" if args.command == "explore-pick" else "patrol_and_pick.launch"
-        launch_arg = ("prefix:=" + str(prefix)) if args.command == "explore-pick" else ("map_file:=" + str(yaml_path))
-        child = subprocess.Popen(
-            ["roslaunch", "team2_autonomous_mission", launch_name, launch_arg, "sim:=" + str(args.sim).lower()],
-            start_new_session=True,
-        )
+        common_args = [
+            "sim:=" + str(args.sim).lower(),
+            "web_video:=" + ("false" if args.no_web_video else "true"),
+            "rosbridge:=" + ("true" if args.rosbridge else "false"),
+        ]
+        if args.command == "auto":
+            for p_old in (yaml_path, pgm_path):
+                if p_old.exists():
+                    bak = p_old.with_suffix(".bak" + p_old.suffix)
+                    p_old.replace(bak)
+                    print("[AUTO] Backed up previous map file to %s" % bak.name, flush=True)
+            launch_cmd = ["roslaunch", "team2_autonomous_mission", "slam_patrol.launch"] + common_args
+        else:
+            launch_name = "explore_and_pick.launch" if args.command == "explore-pick" else "patrol_and_pick.launch"
+            launch_arg = ("prefix:=" + str(prefix)) if args.command == "explore-pick" else ("map_file:=" + str(yaml_path))
+            launch_cmd = ["roslaunch", "team2_autonomous_mission", launch_name, launch_arg] + common_args
+
+        child = subprocess.Popen(launch_cmd, start_new_session=True)
 
         import actionlib
         import cv2
@@ -536,12 +919,32 @@ def main():
         state = {"near": 0, "scan_blocked": False, "scan_ts": 0.0}
         scan_time = [0.0]
 
+        tf_edges = {}
+        tf_lock = threading.Lock()
+        latest_map = [None]
+        map_lock = threading.Lock()
+
+        def tf_cb(msg):
+            with tf_lock:
+                for tr in msg.transforms:
+                    key = (tr.header.frame_id.lstrip("/"), tr.child_frame_id.lstrip("/"))
+                    t_v = tr.transform.translation
+                    r_q = tr.transform.rotation
+                    tf_edges[key] = (t_v.x, t_v.y, t_v.z, r_q.x, r_q.y, r_q.z, r_q.w)
+
+        def map_cb(msg):
+            with map_lock:
+                latest_map[0] = msg
+
         def img_cb(topic):
             def _cb(m):
                 with latest_lock:
                     latest[topic] = m
             rospy.Subscriber(topic, Image, _cb, queue_size=1, buff_size=2 ** 24)
 
+        rospy.Subscriber("/tf", TFMessage, tf_cb, queue_size=50)
+        rospy.Subscriber("/tf_static", TFMessage, tf_cb, queue_size=20)
+        rospy.Subscriber("/map", OccupancyGrid, map_cb, queue_size=2)
         if not args.no_pick:
             for t in (gp.ORB_RGB, gp.ORB_DEPTH, gp.WRIST):
                 img_cb(t)
@@ -559,7 +962,20 @@ def main():
 
         rospy.Subscriber(gp.SCAN_TOPIC, LaserScan, scan_cb, queue_size=1)
 
+        t_scan_wait = time.monotonic() + 25.0
+        while scan_time[0] == 0.0 and time.monotonic() < t_scan_wait and not rospy.is_shutdown():
+            if child.poll() is not None:
+                raise RuntimeError("Navigation launch exited before /scan became active")
+            time.sleep(0.1)
+        if scan_time[0] == 0.0:
+            raise RuntimeError("LiDAR data stale (/scan missing; check /dev/lidar and USB power/control)")
+
+        if not args.no_web_video:
+            host = os.environ.get("ROS_HOSTNAME") or os.environ.get("ROS_IP") or "10.217.210.240"
+            print("[MISSION] Overlay stream: http://%s:8080/stream_viewer?topic=/team2_mission/image_result" % host, flush=True)
+
         wrist_floor_lab = None
+        orb_floor_lab = None
         if not args.no_pick:
             t_end = time.monotonic() + 15.0
             while len(latest) < 3 and time.monotonic() < t_end and not rospy.is_shutdown():
@@ -569,48 +985,34 @@ def main():
             gp.send_arm_pose(joints_pub, gmb.J1_CENTER, gmb.POSE_OBSERVE_WRIST, gmb.GRIPPER_MIN, 2)
             time.sleep(2.5)
             samples = []
+            orb_samples = []
             cal_mask = None
+            orb_cal_mask = None
             for _ in range(8):
                 with latest_lock:
                     w_m = latest.get(gp.WRIST)
+                    o_m = latest.get(gp.ORB_RGB)
                 bgr = None if w_m is None else gp.ros_image_to_bgr(w_m)
                 if bgr is not None:
                     if cal_mask is None:
                         cal_mask = gp.wrist_calibration_mask(bgr.shape[0], bgr.shape[1])
                     samples.append(gp.compute_floor_lab(bgr, cal_mask))
+                o_bgr = None if o_m is None else gp.ros_image_to_bgr(o_m)
+                if o_bgr is not None:
+                    if orb_cal_mask is None:
+                        orb_cal_mask = gp.orbbec_calibration_mask(o_bgr.shape[0], o_bgr.shape[1])
+                    orb_samples.append(gp.compute_floor_lab(o_bgr, orb_cal_mask))
                 time.sleep(0.08)
             if samples:
                 wrist_floor_lab = np.median(np.stack(samples, axis=0), axis=0).astype(np.float32)
                 print("[MISSION] Calibrated wrist floor LAB=%s" % [round(float(x), 1) for x in wrist_floor_lab], flush=True)
-
-        def check_garment_interrupt(orb_hits, wri_hits):
-            if args.no_pick:
-                return 0, 0, False
-            with latest_lock:
-                orb_m = latest.get(gp.ORB_RGB)
-                dep_m = latest.get(gp.ORB_DEPTH)
-                wri_m = latest.get(gp.WRIST)
-            if orb_m is None or dep_m is None or wri_m is None:
-                return orb_hits, wri_hits, False
-            orb = gp.ros_image_to_bgr(orb_m)
-            wrist = gp.ros_image_to_bgr(wri_m)
-            depth = gp.ros_depth_to_m(dep_m)
-            if orb is None or wrist is None or depth is None:
-                return orb_hits, wri_hits, False
-            g_o = gp.find_orbbec(orb, depth)
-            g_w = gp.find_wrist(wrist, floor_lab=wrist_floor_lab, min_y=gp.WRIST_MIN_Y)
-            orb_hits = orb_hits + 1 if g_o is not None else 0
-            wri_hits = wri_hits + 1 if g_w is not None else 0
-            vis = np.hstack((gp.draw(orb, g_o, "Orbbec [nav]"), gp.draw(wrist, g_w, "wrist [nav]")))
-            vis = cv2.resize(vis, (640, 240), interpolation=cv2.INTER_AREA)
-            debug_pub.publish(Image(height=240, width=640, encoding="bgr8", step=640 * 3, data=vis.tobytes()))
-            triggered = (orb_hits >= ORBBEC_INTERRUPT_HITS) or (wri_hits >= WRIST_INTERRUPT_HITS)
-            return orb_hits, wri_hits, triggered
+            if orb_samples:
+                orb_floor_lab = np.median(np.stack(orb_samples, axis=0), axis=0).astype(np.float32)
+                print("[MISSION] Calibrated Orbbec floor LAB=%s" % [round(float(x), 1) for x in orb_floor_lab], flush=True)
 
         if args.command == "explore-pick":
             print("[EXPLORE-PICK] Exploring & scanning for garments...", flush=True)
-            orb_hits = 0
-            wri_hits = 0
+            gate = TemporalGarmentGate()
             exp_t0 = time.monotonic()
             while child.poll() is None and not rospy.is_shutdown():
                 if (time.monotonic() - exp_t0) > 15.0 and (time.monotonic() - scan_time[0]) > 4.0:
@@ -619,20 +1021,142 @@ def main():
                     time.sleep(1.5)
                     print("[EXPLORE-PICK] Exploration map saved:", yaml_path, flush=True)
                     return
-                orb_hits, wri_hits, trig = check_garment_interrupt(orb_hits, wri_hits)
-                if trig:
-                    print("[EXPLORE-PICK] Garment spotted! Stopping explore & move_base...", flush=True)
-                    subprocess.run(["rosnode", "kill", "/explore"], check=False)
-                    client.cancel_all_goals()
-                    client.wait_for_result(rospy.Duration(3.0))
-                    picked = _run_approach_and_pick(
-                        args, gp, gmb, rospy, latest, latest_lock, joints_pub, cmd_pub, debug_pub, state, wrist_floor_lab, Image, Twist
-                    )
-                    print("[EXPLORE-PICK] Pick result=%s; saving map to %s..." % (picked, prefix), flush=True)
-                    _save_slam_map(prefix)
-                    return
+                if not args.no_pick:
+                    with latest_lock:
+                        orb_m = latest.get(gp.ORB_RGB)
+                        dep_m = latest.get(gp.ORB_DEPTH)
+                        wri_m = latest.get(gp.WRIST)
+                    if orb_m is not None and dep_m is not None and wri_m is not None:
+                        orb = gp.ros_image_to_bgr(orb_m)
+                        wrist = gp.ros_image_to_bgr(wri_m)
+                        depth = gp.ros_depth_to_m(dep_m)
+                        if orb is not None and wrist is not None and depth is not None:
+                            g_o, orb_rej = gp.find_orbbec(orb, depth, floor_lab=orb_floor_lab, edge_margin=6, return_debug=True)
+                            g_w = gp.find_wrist(wrist, floor_lab=wrist_floor_lab, min_y=gp.WRIST_MIN_Y)
+                            trig = gate.update(g_o, g_w)
+                            note = "explore orb=%d/%d wri=%d/%d" % (gate.orb_hits, gate.orb_hits_req, gate.wri_hits, gate.wri_hits_req)
+                            _publish_overlay(
+                                cv2, debug_pub, Image, orb, wrist, g_o, g_w,
+                                (gp.draw, "Orbbec [explore]", gp.draw_rejects), "wrist [explore]", note, orb_rej=orb_rej,
+                            )
+                            if trig:
+                                print("[EXPLORE-PICK] Garment spotted! Stopping explore & move_base...", flush=True)
+                                subprocess.run(["rosnode", "kill", "/explore"], check=False)
+                                client.cancel_all_goals()
+                                client.wait_for_result(rospy.Duration(3.0))
+                                picked = _run_approach_and_pick(
+                                    args, gp, gmb, rospy, latest, latest_lock, joints_pub, cmd_pub, debug_pub, state,
+                                    wrist_floor_lab, Image, Twist, orb_floor_lab=orb_floor_lab,
+                                    search_timeout=args.pick_search_timeout,
+                                )
+                                print("[EXPLORE-PICK] Pick result=%s; saving map to %s..." % (picked, prefix), flush=True)
+                                _save_slam_map(prefix)
+                                return
                 time.sleep(0.2)
             raise RuntimeError("Exploration exited before map save or garment pick")
+
+        if args.command == "auto":
+            # Phase 0: confirm map->base_footprint TF and wait for start gate
+            if _lookup_tf_blocking(tf_edges, tf_lock, rospy, timeout_s=10.0) is None:
+                raise RuntimeError("Missing TF map->base_footprint before auto mapping")
+
+            if args.wait_enter:
+                print("[AUTO] Phase 0: Ready at (0, 0). Press Enter to start autonomous mapping...", flush=True)
+                input()
+            elif args.start_delay > 0:
+                print("[AUTO] Phase 0: Starting autonomous mapping in %.1fs..." % args.start_delay, flush=True)
+                delay_end = time.monotonic() + args.start_delay
+                while time.monotonic() < delay_end and not rospy.is_shutdown():
+                    if child.poll() is not None:
+                        raise RuntimeError("SLAM navigation launch exited during startup countdown")
+                    time.sleep(0.25)
+
+            # Phase 1: frontier exploration with explore_lite (no sensor restart afterwards)
+            print("[AUTO] Phase 1: Autonomous mapping (timeout=%.0fs, min_frontier=%.2fm)..." % (args.explore_timeout, args.min_frontier), flush=True)
+            explore_proc = subprocess.Popen(
+                [
+                    "roslaunch", "team2_autonomous_mission", "explore_only.launch",
+                    "prefix:=" + str(prefix),
+                    "min_frontier_size:=" + str(args.min_frontier),
+                ],
+                start_new_session=True,
+            )
+            exp_t0 = time.monotonic()
+            stop_reason = None
+            last_overlay = 0.0
+            while not rospy.is_shutdown():
+                if child.poll() is not None:
+                    raise RuntimeError("SLAM navigation launch exited during mapping")
+                if (time.monotonic() - scan_time[0]) > 4.0:
+                    raise RuntimeError("LiDAR data stale during auto mapping")
+                if finish_flag.exists():
+                    finish_flag.unlink()
+                    stop_reason = "finish-map command"
+                    break
+                if explore_proc.poll() is not None:
+                    stop_reason = "frontier exploration completed (exit %d)" % explore_proc.returncode
+                    break
+                if (time.monotonic() - exp_t0) >= args.explore_timeout:
+                    stop_reason = "explore-timeout %.0fs reached" % args.explore_timeout
+                    break
+                if not args.no_pick and (time.monotonic() - last_overlay) >= 0.3:
+                    with latest_lock:
+                        orb_m = latest.get(gp.ORB_RGB)
+                        wri_m = latest.get(gp.WRIST)
+                    if orb_m is not None and wri_m is not None:
+                        orb = gp.ros_image_to_bgr(orb_m)
+                        wrist = gp.ros_image_to_bgr(wri_m)
+                        if orb is not None and wrist is not None:
+                            rem = max(0.0, args.explore_timeout - (time.monotonic() - exp_t0))
+                            _publish_overlay(
+                                cv2, debug_pub, Image, orb, wrist, None, None,
+                                (gp.draw, "Orbbec [mapping]"), "wrist [mapping]", "Phase 1 mapping (%.0fs left)" % rem,
+                            )
+                            last_overlay = time.monotonic()
+                time.sleep(0.25)
+
+            if rospy.is_shutdown():
+                return
+
+            print("[AUTO] Stopping /explore (%s)..." % (stop_reason or "done"), flush=True)
+            subprocess.run(["rosnode", "kill", "/explore"], check=False)
+            _stop_process_tree(explore_proc)
+            explore_proc = None
+            client.cancel_all_goals()
+            client.wait_for_result(rospy.Duration(3.0))
+            _save_slam_map(prefix)
+            print("[AUTO] Saved map to %s.{yaml,pgm}" % prefix, flush=True)
+
+            # Phase 2: optional return to origin (0, 0, 0)
+            if args.return_origin:
+                print("[AUTO] Phase 2: Returning to origin (0.0, 0.0, 0.0)...", flush=True)
+                ok_home = _move_to_pose(client, MoveBaseGoal, GoalStatus, rospy, 0.0, 0.0, 0.0, args.timeout, scan_time)
+                print("[AUTO] Return to origin %s" % ("succeeded" if ok_home else "timed out; starting patrol from current pose"), flush=True)
+
+            # Phase 3: enter serpentine patrol on live /map while sensors keep streaming
+            with map_lock:
+                m = latest_map[0]
+            if m is None:
+                m = rospy.wait_for_message("/map", OccupancyGrid, timeout=15)
+            origin = m.info.origin
+            res = m.info.resolution
+            if abs(origin.orientation.z) > 1e-6 or abs(origin.orientation.w - 1.0) > 1e-6:
+                raise RuntimeError("Rotated maps not supported")
+            x0, y0 = origin.position.x, origin.position.y
+            grid = np.array(m.data).reshape(m.info.height, m.info.width)
+            tf_cur = _lookup_tf_blocking(tf_edges, tf_lock, rospy, timeout_s=5.0)
+            if tf_cur is None:
+                raise RuntimeError("Missing TF map->base_footprint before patrol")
+            start_rc = (math.floor((tf_cur[1] - y0) / res), math.floor((tf_cur[0] - x0) / res))
+            rospy.wait_for_service("/move_base/make_plan", timeout=20)
+            plan_srv = rospy.ServiceProxy("/move_base/make_plan", GetPlan)
+            print("[AUTO] Phase 3: Entering looping patrol from (%.2f, %.2f)..." % (tf_cur[0], tf_cur[1]), flush=True)
+            _run_patrol_loop(
+                args, gp, gmb, rospy, cv2, client, plan_srv, MoveBaseGoal, GoalStatus, PoseStamped, Image, Twist,
+                grid, x0, y0, res, start_rc, joints_pub, cmd_pub, debug_pub, latest, latest_lock, state, scan_time,
+                tf_edges, tf_lock, wrist_floor_lab, orb_floor_lab,
+            )
+            return
 
         # ---------------- patrol-pick ----------------
         m = rospy.wait_for_message("/map", OccupancyGrid, timeout=30)
@@ -666,96 +1190,14 @@ def main():
         x0, y0 = origin.position.x, origin.position.y
         pos = pose.pose.pose.position
         grid = np.array(m.data).reshape(m.info.height, m.info.width)
-        points = route(grid, res, (math.floor((pos.y - y0) / res), math.floor((pos.x - x0) / res)), args.clearance, args.spacing)
-        print("[PATROL-PICK] Generated %d patrol waypoints" % len(points), flush=True)
-
-        tf_edges = {}
-        tf_lock = threading.Lock()
-
-        def tf_cb(msg):
-            with tf_lock:
-                for tr in msg.transforms:
-                    key = (tr.header.frame_id.lstrip("/"), tr.child_frame_id.lstrip("/"))
-                    t_v = tr.transform.translation
-                    r_q = tr.transform.rotation
-                    tf_edges[key] = (t_v.x, t_v.y, t_v.z, r_q.x, r_q.y, r_q.z, r_q.w)
-
-        rospy.Subscriber("/tf", TFMessage, tf_cb, queue_size=50)
-        rospy.Subscriber("/tf_static", TFMessage, tf_cb, queue_size=20)
-        time.sleep(2.0)
+        start_rc = (math.floor((pos.y - y0) / res), math.floor((pos.x - x0) / res))
         rospy.wait_for_service("/move_base/make_plan", timeout=20)
-        plan = rospy.ServiceProxy("/move_base/make_plan", GetPlan)
-
-        cycle = 0
-        orb_hits = 0
-        wri_hits = 0
-        while not rospy.is_shutdown() and (args.loops == 0 or cycle < args.loops):
-            reached = 0
-            for iy, ix in points:
-                if child.poll() is not None:
-                    raise RuntimeError("Navigation launch exited")
-                tf_res = None
-                tf_end = time.monotonic() + 5.0
-                while tf_res is None and time.monotonic() < tf_end and not rospy.is_shutdown():
-                    with tf_lock:
-                        tf_res = _resolve_tf_chain(tf_edges, "map", "base_footprint")
-                    if tf_res is None:
-                        time.sleep(0.05)
-                if tf_res is None:
-                    raise RuntimeError("Missing TF map->base_footprint")
-                start = PoseStamped()
-                start.header.frame_id = "map"
-                start.header.stamp = rospy.Time.now()
-                start.pose.position.x = tf_res[0]
-                start.pose.position.y = tf_res[1]
-                start.pose.position.z = tf_res[2]
-                start.pose.orientation.x = tf_res[3]
-                start.pose.orientation.y = tf_res[4]
-                start.pose.orientation.z = tf_res[5]
-                start.pose.orientation.w = tf_res[6]
-
-                goal = MoveBaseGoal()
-                goal.target_pose.header = start.header
-                goal.target_pose.pose.position.x = x0 + (ix + 0.5) * res
-                goal.target_pose.pose.position.y = y0 + (iy + 0.5) * res
-                goal.target_pose.pose.orientation.w = 1.0
-                if not plan(start, goal.target_pose, 0.0).plan.poses:
-                    continue
-                if time.monotonic() - scan_time[0] > 2.0:
-                    raise RuntimeError("LiDAR data stale")
-
-                client.send_goal(goal)
-                g_deadline = time.monotonic() + args.timeout
-                while not client.wait_for_result(rospy.Duration(0.2)):
-                    if time.monotonic() - scan_time[0] > 2.0:
-                        raise RuntimeError("LiDAR data stale")
-                    orb_hits, wri_hits, trig = check_garment_interrupt(orb_hits, wri_hits)
-                    if trig:
-                        print("[PATROL-PICK] Garment spotted! Cancelling goal & grabbing...", flush=True)
-                        client.cancel_goal()
-                        if not client.wait_for_result(rospy.Duration(3.0)):
-                            client.cancel_all_goals()
-                        picked = _run_approach_and_pick(
-                            args, gp, gmb, rospy, latest, latest_lock, joints_pub, cmd_pub, debug_pub, state, wrist_floor_lab, Image, Twist
-                        )
-                        print("[PATROL-PICK] Pick result=%s" % picked, flush=True)
-                        if picked and not args.continue_after_pick:
-                            return
-                        orb_hits, wri_hits = 0, 0
-                        break
-                    if time.monotonic() > g_deadline:
-                        client.cancel_goal()
-                        break
-
-                if client.get_state() == GoalStatus.SUCCEEDED:
-                    reached += 1
-                else:
-                    client.cancel_goal()
-                    client.wait_for_result(rospy.Duration(3.0))
-            if not reached and not args.continue_after_pick:
-                raise RuntimeError("No patrol goals reached")
-            cycle += 1
-            print("[PATROL-PICK] Cycle %d reached %d of %d" % (cycle, reached, len(points)), flush=True)
+        plan_srv = rospy.ServiceProxy("/move_base/make_plan", GetPlan)
+        _run_patrol_loop(
+            args, gp, gmb, rospy, cv2, client, plan_srv, MoveBaseGoal, GoalStatus, PoseStamped, Image, Twist,
+            grid, x0, y0, res, start_rc, joints_pub, cmd_pub, debug_pub, latest, latest_lock, state, scan_time,
+            tf_edges, tf_lock, wrist_floor_lab, orb_floor_lab,
+        )
 
     except KeyboardInterrupt:
         print("Stopping mission", flush=True)
@@ -766,17 +1208,11 @@ def main():
             for _ in range(5):
                 cmd_pub.publish(Twist())
                 time.sleep(0.05)
-        if child is not None and child.poll() is None:
-            os.killpg(child.pid, signal.SIGINT)
-            try:
-                child.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                os.killpg(child.pid, signal.SIGTERM)
-                child.wait(timeout=10)
-        if (ROOT / "mission.pid").exists():
-            (ROOT / "mission.pid").unlink()
-        if (ROOT / "mission.mode").exists():
-            (ROOT / "mission.mode").unlink()
+        _stop_process_tree(explore_proc)
+        _stop_process_tree(child)
+        for p_tmp in (ROOT / "mission.pid", ROOT / "mission.mode", finish_flag):
+            if p_tmp.exists():
+                p_tmp.unlink()
 
 
 if __name__ == "__main__":

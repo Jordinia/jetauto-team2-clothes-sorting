@@ -14,10 +14,14 @@ TebLocalPlannerROS:
   footprint_model:
     type: "polygon"
     vertices: [[-0.18, -0.14], [-0.18, 0.14], [0.18, 0.14], [0.18, -0.14]]
-  min_obstacle_dist: 0.18
+  min_obstacle_dist: 0.14
+  inflation_dist: 0.25
+  costmap_obstacles_behind_robot_dist: 0.6
+  obstacle_poses_affected: 10
   max_vel_x: 0.16
   max_vel_x_backwards: 0.06
   max_vel_theta: 0.30
   weight_kinematics_forward_drive: 25.0
+  weight_viapoint: 5.0
   xy_goal_tolerance: 0.15
-  yaw_goal_tolerance: 0.60
+  yaw_goal_tolerance: 3.14

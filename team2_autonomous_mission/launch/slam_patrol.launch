@@ -1,0 +1,23 @@
+<launch>
+  <arg name="sim" default="false"/>
+  <arg name="web_video" default="true"/>
+  <arg name="rosbridge" default="false"/>
+  <include file="$(find jetauto_slam)/launch/include/jetauto_robot.launch">
+    <arg name="app" value="false"/>
+    <arg name="robot_name" value="/"/>
+    <arg name="master_name" value="/"/>
+    <arg name="use_joy" value="false"/>
+    <arg name="set_pose" value="false"/>
+    <arg name="sim" value="$(arg sim)"/>
+  </include>
+  <!-- Reduce USB 2.0 hub bandwidth and CPU load on Jetson Nano -->
+  <param name="/depth_cam/enable_ir" value="false"/>
+  <param name="/depth_cam/enable_point_cloud" value="false"/>
+  <include file="$(find jetauto_slam)/launch/include/gmapping.launch"/>
+  <include file="$(find jetauto_navigation)/launch/include/move_base.launch">
+    <arg name="sim" value="$(arg sim)"/>
+  </include>
+  <rosparam file="$(find team2_autonomous_mission)/config/safe_footprint_override.yaml" command="load" ns="move_base"/>
+  <node if="$(arg web_video)" pkg="web_video_server" type="web_video_server" name="web_video_server" output="screen"/>
+  <include if="$(arg rosbridge)" file="$(find jetauto_bringup)/launch/rosbridge.launch"/>
+</launch>

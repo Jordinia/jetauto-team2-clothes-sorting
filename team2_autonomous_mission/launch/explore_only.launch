@@ -1,0 +1,21 @@
+<launch>
+  <arg name="prefix"/>
+  <arg name="min_frontier_size" default="0.65"/>
+  <arg name="progress_timeout" default="15.0"/>
+  <arg name="planner_frequency" default="0.33"/>
+  <node pkg="explore_lite" type="explore" respawn="false" name="explore" output="screen">
+    <param name="map_topic" value="map"/>
+    <param name="map_save_path" value="$(arg prefix)"/>
+    <param name="robot_base_frame" value="base_footprint"/>
+    <param name="costmap_topic" value="map"/>
+    <param name="costmap_updates_topic" value="map_updates"/>
+    <param name="visualize" value="true"/>
+    <param name="planner_frequency" value="$(arg planner_frequency)"/>
+    <param name="progress_timeout" value="$(arg progress_timeout)"/>
+    <param name="potential_scale" value="3.0"/>
+    <param name="orientation_scale" value="0.0"/>
+    <param name="gain_scale" value="1.0"/>
+    <param name="transform_tolerance" value="0.3"/>
+    <param name="min_frontier_size" value="$(arg min_frontier_size)"/>
+  </node>
+</launch>

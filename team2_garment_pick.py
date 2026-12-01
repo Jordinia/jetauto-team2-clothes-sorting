@@ -169,15 +169,81 @@ def wrist_calibration_mask(h, w):
     return mask
 
 
-def find_orbbec(bgr, depth_m=None, floor_lab=None):
-    """Detect floor garment in Orbbec RGB view, vetoing walls/tall objects."""
+def orbbec_calibration_mask(h, w):
+    """Lower-floor rows excluding the robot gripper box for startup Orbbec floor LAB calibration."""
+    mask = np.zeros((h, w), bool)
+    mask[ORB_FLOOR_ROWS[0]:ORB_FLOOR_ROWS[1]] = True
+    x0, y0, x1, y1 = ORB_ROBOT_BOX
+    mask[y0:y1, x0:x1] = False
+    return mask
+
+
+def _orbbec_reject_reason(c, h, w, z, heights, edge_margin):
+    """Return rejection reason string for an Orbbec candidate, or None if valid."""
+    m, (x, y, bw, bh, area), (_, cy), _, _ = c
+    if area < 0.002 * h * w or y <= ORB_SEARCH_TOP + 1:
+        return "small"
+    if edge_margin > 0 and (x <= edge_margin or (x + bw) >= (w - edge_margin)):
+        return "edge"
+
+    z_exp = ORB_K[1] * ORB_HEIGHT / max(1.0, cy - ORB_K[3]) if cy > ORB_K[3] + 5 else None
+    if z_exp is not None and (ORB_X + z_exp) > MAX_SEARCH_AHEAD_M:
+        return "far"
+    if heights is None or z is None:
+        return None
+
+    hv = heights[m]
+    hv = hv[np.isfinite(hv)]
+    zv = z[m]
+    zv = zv[zv > 0.2]
+    cov = hv.size / float(area)
+    if z_exp is not None and z_exp >= 0.78 and cov < 0.20:
+        return "no-depth"
+    if cov < 0.20:
+        return None
+
+    h90 = float(np.percentile(hv, 90))
+    h10 = float(np.percentile(hv, 10))
+    z_med = float(np.median(zv))
+    if h90 > MAX_GARMENT_HEIGHT:
+        return "tall"
+    if h10 < -0.10:
+        return "below"
+    if z_exp is not None and abs(z_med - z_exp) > max(0.35, 0.25 * z_exp):
+        return "z-err"
+
+    ya0, ya1 = max(0, y - 36), max(0, y - 6)
+    if ya1 > ya0:
+        above_area = max(1, (ya1 - ya0) * bw)
+        z_ab = z[ya0:ya1, x : x + bw]
+        h_ab = heights[ya0:ya1, x : x + bw]
+        valid_ab = (z_ab > 0.2) & np.isfinite(h_ab)
+        if valid_ab.sum() >= 0.20 * above_area:
+            z_ab_med = float(np.median(z_ab[valid_ab]))
+            h_ab_90 = float(np.percentile(h_ab[valid_ab], 90))
+            if abs(z_ab_med - z_med) <= 0.16 and h_ab_90 > 0.15:
+                return "attached"
+    return None
+
+
+def find_orbbec(bgr, depth_m=None, floor_lab=None, edge_margin=0, return_debug=False):
+    """Detect floor garment in Orbbec RGB view, rejecting tall, attached, or no-depth false blobs."""
     h, w = bgr.shape[:2]
-    if floor_lab is not None:
-        floor_ref = floor_lab
+    z = None
+    heights = None
+    if depth_m is not None:
+        z = cv2.remap(depth_m, _MAPS[0], _MAPS[1], cv2.INTER_NEAREST)
+        heights = np.where(z > 0.2, ORB_HEIGHT - (np.arange(h)[:, None] - ORB_K[3]) * z / ORB_K[1], np.nan)
+
+    floor_rows = orbbec_calibration_mask(h, w)
+    if heights is not None:
+        dyn_floor = floor_rows & np.isfinite(heights) & (np.abs(heights) <= 0.08)
+        if dyn_floor.sum() >= 0.10 * floor_rows.sum():
+            floor_ref = dyn_floor
+        else:
+            floor_ref = floor_lab if floor_lab is not None else floor_rows
     else:
-        floor = np.zeros((h, w), bool)
-        floor[ORB_FLOOR_ROWS[0]:ORB_FLOOR_ROWS[1]] = True
-        floor_ref = floor
+        floor_ref = floor_lab if floor_lab is not None else floor_rows
 
     keep = np.zeros((h, w), bool)
     keep[ORB_SEARCH_TOP + 1:] = True
@@ -185,32 +251,33 @@ def find_orbbec(bgr, depth_m=None, floor_lab=None):
     keep[y0:y1, x0:x1] = False
 
     lab, cands = _candidates(bgr, floor_ref, keep)
-    heights = None
-    if depth_m is not None:
-        z = cv2.remap(depth_m, _MAPS[0], _MAPS[1], cv2.INTER_NEAREST)
-        heights = np.where(z > 0.2, ORB_HEIGHT - (np.arange(h)[:, None] - ORB_K[3]) * z / ORB_K[1], np.nan)
-
     best = None
+    rejected = []
     for c in cands:
-        m, (_, y, _, _, area) = c[0], c[1]
-        if area < 0.002 * h * w or y <= ORB_SEARCH_TOP + 1:
+        reason = _orbbec_reject_reason(c, h, w, z, heights, edge_margin)
+        if reason is not None:
+            if return_debug and reason != "small":
+                rejected.append((c[1][:4], reason))
             continue
-        if heights is not None:
-            hv = heights[m]
-            hv = hv[np.isfinite(hv)]
-            if hv.size > 0.3 * area and np.percentile(hv, 90) > MAX_GARMENT_HEIGHT:
-                continue
-        if best is None or area > best[1][4]:
+        if best is None or c[1][4] > best[1][4]:
             best = c
+
     if best is None:
-        return None
+        return (None, rejected) if return_debug else None
 
     g = _describe(lab, best)
     g["bearing"] = math.atan2(ORB_K[2] - g["cx"], ORB_K[0])
     g["ahead_m"] = ORB_X + ORB_K[1] * ORB_HEIGHT / (g["cy"] - ORB_K[3]) if g["cy"] > ORB_K[3] + 5 else None
+    if z is not None:
+        zv = z[best[0]]
+        zv = zv[zv > 0.2]
+        if zv.size:
+            g["z_med"] = float(np.median(zv))
     if g["ahead_m"] is not None and g["ahead_m"] > MAX_SEARCH_AHEAD_M:
-        return None
-    return g
+        if return_debug:
+            rejected.append((g["box"], "far"))
+        return (None, rejected) if return_debug else None
+    return (g, rejected) if return_debug else g
 
 
 def find_wrist(bgr, floor_lab=None, min_y=WRIST_MIN_Y):
@@ -267,6 +334,14 @@ def draw(bgr, g, label):
     return out
 
 
+def draw_rejects(bgr, rejected):
+    """Overlay rejected candidates in orange with short veto tags for field debugging."""
+    for (x, y, w, h), reason in rejected or ():
+        cv2.rectangle(bgr, (x, y), (x + w, y + h), (0, 140, 255), 1)
+        cv2.putText(bgr, reason, (x, max(44, y - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 140, 255), 1)
+    return bgr
+
+
 def self_check():
     floor = np.full((480, 640, 3), (60, 85, 125), np.uint8)
     assert find_orbbec(floor) is None and find_wrist(floor) is None
@@ -296,6 +371,37 @@ def self_check():
     depth = np.zeros((480, 640), np.float32)
     depth[300:420, 280:450] = 1.6
     assert find_orbbec(tall, depth) is None
+
+    # Realistic floor depth map: attached vertical structure above blob must be vetoed, real garment passes
+    v_rows = np.arange(480, dtype=np.float32)[:, None]
+    floor_depth = np.where(
+        v_rows > ORB_K[3] + 5.0,
+        ORB_K[1] * ORB_HEIGHT / np.maximum(1.0, v_rows - ORB_K[3]),
+        3.5,
+    ).astype(np.float32)
+    floor_depth = np.broadcast_to(floor_depth, (480, 640)).copy()
+
+    # Specular glare / zero-depth far region must be rejected when z_exp >= 0.78m
+    glare_far = floor.copy()
+    cv2.rectangle(glare_far, (250, 355), (370, 395), (235, 235, 235), -1)
+    bad_depth = floor_depth.copy()
+    bad_depth[340:420, 230:400] = 0.0
+    g_nd, rej_nd = find_orbbec(glare_far, bad_depth, return_debug=True)
+    assert g_nd is None and any(r == "no-depth" for _, r in rej_nd), (g_nd, rej_nd)
+
+    # Low bright foot/base attached to vertical wall/leg at same depth must be rejected as "attached"
+    sock_img = floor.copy()
+    cv2.rectangle(sock_img, (260, 360), (350, 395), (235, 235, 235), -1)
+    sock_depth = floor_depth.copy()
+    sock_depth[320:395, 255:355] = 1.60
+    g_att, rej_att = find_orbbec(sock_img, sock_depth, return_debug=True)
+    assert g_att is None and any(r == "attached" for _, r in rej_att), (g_att, rej_att)
+
+    # Real garment on floor (z_med ~ floor depth, background above is farther floor) must pass
+    cloth_depth = floor_depth.copy()
+    cloth_depth[360:395, 260:350] = 1.58
+    g_ok, _ = find_orbbec(sock_img, cloth_depth, edge_margin=6, return_debug=True)
+    assert g_ok is not None and g_ok["color"] == "light", g_ok
 
     # Top-edge distant object on wrist (cy < WRIST_MIN_Y / y <= 5) must be rejected
     top_blob = floor.copy()
@@ -563,9 +669,12 @@ def main():
     time.sleep(dur_s + 0.5)
 
     wrist_floor_lab = None
+    orb_floor_lab = None
     if not args.no_floor_cal:
         samples = []
+        orb_samples = []
         cal_mask = None
+        orb_cal_mask = None
         for _ in range(8):
             w_bgr = ros_image_to_bgr(latest[WRIST])
             if w_bgr is not None:
@@ -573,10 +682,19 @@ def main():
                     h, w = w_bgr.shape[:2]
                     cal_mask = wrist_calibration_mask(h, w)
                 samples.append(compute_floor_lab(w_bgr, cal_mask))
+            o_bgr = ros_image_to_bgr(latest[ORB_RGB])
+            if o_bgr is not None:
+                if orb_cal_mask is None:
+                    oh, ow = o_bgr.shape[:2]
+                    orb_cal_mask = orbbec_calibration_mask(oh, ow)
+                orb_samples.append(compute_floor_lab(o_bgr, orb_cal_mask))
             time.sleep(0.08)
         if samples:
             wrist_floor_lab = np.median(np.stack(samples, axis=0), axis=0).astype(np.float32)
             print("calibrated wrist floor LAB=%s" % [round(float(x), 1) for x in wrist_floor_lab], flush=True)
+        if orb_samples:
+            orb_floor_lab = np.median(np.stack(orb_samples, axis=0), axis=0).astype(np.float32)
+            print("calibrated Orbbec floor LAB=%s" % [round(float(x), 1) for x in orb_floor_lab], flush=True)
 
     phase = "search"
     t0 = time.time()
@@ -608,6 +726,7 @@ def main():
                 last_color = g_w["color"]
             wrist_hits = wrist_hits + 1 if g_w else 0
             g_o = None
+            orb_rejected = []
             note = ""
 
             if phase == "search":
@@ -623,7 +742,7 @@ def main():
                         flush=True,
                     )
                 else:
-                    g_o = find_orbbec(orb, depth)
+                    g_o, orb_rejected = find_orbbec(orb, depth, floor_lab=orb_floor_lab, return_debug=True)
                     if g_o:
                         b = g_o["bearing"]
                         last_orb = (g_o, time.time())
@@ -700,7 +819,8 @@ def main():
             sx, sy = stop_px
             cv2.rectangle(w_vis, (sx - args.tol_x, sy - args.tol_y), (sx + args.tol_x, sy + args.tol_y), (255, 0, 255), 2)
             cv2.drawMarker(w_vis, (sx, sy), (255, 0, 255), cv2.MARKER_CROSS, 16, 2)
-            vis = np.hstack((draw(orb, g_o, "Orbbec [%s]" % phase), w_vis))
+            o_vis = draw_rejects(draw(orb, g_o, "Orbbec [%s]" % phase), orb_rejected)
+            vis = np.hstack((o_vis, w_vis))
             cv2.putText(vis, note, (8, 470), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
             vis = cv2.resize(vis, (640, 240), interpolation=cv2.INTER_AREA)
             debug_pub.publish(Image(height=240, width=640, encoding="bgr8", step=640 * 3, data=vis.tobytes()))

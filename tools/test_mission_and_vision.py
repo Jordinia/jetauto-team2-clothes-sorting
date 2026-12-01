@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Offline regression test suite for Team 2 vision false-positive filtering and auto map->patrol->pick logic."""
+import ast
+import importlib.util
+import math
+import pathlib
+import sys
+import tempfile
+import unittest
+
+import cv2
+import numpy as np
+
+REPO = pathlib.Path(__file__).resolve().parents[1]
+MISSION_SCRIPT = REPO / "team2_autonomous_mission" / "scripts" / "team2_mission.py"
+PICK_SCRIPT = REPO / "team2_garment_pick.py"
+BACKUP_SCRIPT = REPO / "team2_garment_macro_backup.py"
+MANUAL_DIR = REPO / "dataset" / "manual"
+
+
+def _load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+gp = _load_module("team2_garment_pick", PICK_SCRIPT)
+gmb = _load_module("team2_garment_macro_backup", BACKUP_SCRIPT)
+tm = _load_module("team2_mission", MISSION_SCRIPT)
+
+
+def _synthetic_floor_depth():
+    v_rows = np.arange(480, dtype=np.float32)[:, None]
+    depth = np.where(
+        v_rows > gp.ORB_K[3] + 5.0,
+        gp.ORB_K[1] * gp.ORB_HEIGHT / np.maximum(1.0, v_rows - gp.ORB_K[3]),
+        3.5,
+    ).astype(np.float32)
+    return np.broadcast_to(depth, (480, 640)).copy()
+
+
+class TestPython36Compatibility(unittest.TestCase):
+    def test_no_py38_syntax_or_subproc_flags(self):
+        for script in (PICK_SCRIPT, BACKUP_SCRIPT, MISSION_SCRIPT):
+            src = script.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(script))
+            if hasattr(ast, "NamedExpr"):
+                walrus = [n for n in ast.walk(tree) if isinstance(n, ast.NamedExpr)]
+                self.assertEqual(walrus, [], "Python 3.6 forbids := in %s" % script.name)
+            self.assertNotIn("capture_output=", src, "Python 3.6 forbids capture_output in %s" % script.name)
+
+
+class TestOrbbecAndWristVision(unittest.TestCase):
+    def test_real_rgbd_shirt_detected_and_background_rejected(self):
+        rgb_path = MANUAL_DIR / "depth_cam_rgb_20261124_111213_772.jpg"
+        dep_path = MANUAL_DIR / "depth_cam_depth_20261124_111213_772.png"
+        self.assertTrue(rgb_path.exists() and dep_path.exists())
+
+        rgb = cv2.imread(str(rgb_path), cv2.IMREAD_COLOR)
+        raw_depth = cv2.imread(str(dep_path), cv2.IMREAD_UNCHANGED)
+        depth_m = raw_depth.astype(np.float32) * 0.001
+
+        g, rej = gp.find_orbbec(rgb, depth_m, edge_margin=6, return_debug=True)
+        self.assertIsNotNone(g, "Expected real shirt detection, rej=%s" % (rej,))
+        self.assertEqual(g["color"], "light")
+        self.assertTrue(250 <= g["cx"] <= 360 and 350 <= g["cy"] <= 400, g)
+        self.assertTrue(1.4 <= g["z_med"] <= 1.9, g)
+        self.assertGreater(len(rej), 0, "Expected background decoys to produce debug reject tags")
+
+        # Mask out the true shirt box with surrounding wooden floor color; verify zero false positives
+        x, y, bw, bh = g["box"]
+        floor_rgb = rgb.copy()
+        floor_patch = np.median(rgb[405:440, 220:400].reshape(-1, 3), axis=0).astype(np.uint8)
+        floor_rgb[max(0, y - 6):min(480, y + bh + 6), max(0, x - 6):min(640, x + bw + 6)] = floor_patch
+        g_bg, rej_bg = gp.find_orbbec(floor_rgb, depth_m, edge_margin=6, return_debug=True)
+        self.assertIsNone(g_bg, "False positive after masking real shirt: %s (rej=%s)" % (g_bg, rej_bg))
+
+    def test_real_non_garment_orbbec_frames_return_none(self):
+        for fname in (
+            "depth_cam_rgb_20261123_113819_973.jpg",
+            "depth_cam_rgb_20261123_113824_332.jpg",
+            "depth_cam_rgb_20261123_122927_116.jpg",
+            "depth_cam_rgb_20261123_123054_556.jpg",
+        ):
+            rgb = cv2.imread(str(MANUAL_DIR / fname), cv2.IMREAD_COLOR)
+            self.assertIsNotNone(rgb, fname)
+            self.assertIsNone(gp.find_orbbec(rgb, edge_margin=6), fname)
+
+    def test_real_wrist_frames_smoke(self):
+        frames = sorted(MANUAL_DIR.glob("usb_cam_*.jpg"))
+        self.assertGreater(len(frames), 0)
+        for p in frames:
+            bgr = cv2.imread(str(p), cv2.IMREAD_COLOR)
+            res = gp.find_wrist(bgr, min_y=gp.WRIST_MIN_Y)
+            self.assertTrue(res is None or ("cx" in res and "cy" in res and res["cy"] >= gp.WRIST_MIN_Y), (p.name, res))
+
+    def test_synthetic_orbbec_rejection_reasons(self):
+        floor = np.full((480, 640, 3), (60, 85, 125), np.uint8)
+        fdepth = _synthetic_floor_depth()
+
+        # 1. no-depth specular glare at far range
+        img = floor.copy()
+        cv2.rectangle(img, (250, 355), (370, 395), (235, 235, 235), -1)
+        d_nd = fdepth.copy()
+        d_nd[340:420, 230:400] = 0.0
+        g, rej = gp.find_orbbec(img, d_nd, return_debug=True)
+        self.assertIsNone(g)
+        self.assertTrue(any(r == "no-depth" for _, r in rej), rej)
+
+        # 2. attached baseboard/chair leg above bright bottom blob
+        d_att = fdepth.copy()
+        d_att[315:395, 245:375] = 1.60
+        g, rej = gp.find_orbbec(img, d_att, return_debug=True)
+        self.assertIsNone(g)
+        self.assertTrue(any(r == "attached" for _, r in rej), rej)
+
+        # 3. closer wall patch triggers tall rejection & overly deep floor triggers below rejection
+        d_tall_wall = fdepth.copy()
+        d_tall_wall[355:395, 250:370] = 0.85
+        g, rej = gp.find_orbbec(img, d_tall_wall, return_debug=True)
+        self.assertIsNone(g)
+        self.assertTrue(any(r == "tall" for _, r in rej), rej)
+
+        d_below = fdepth.copy()
+        d_below[355:395, 250:370] = 2.50
+        g, rej = gp.find_orbbec(img, d_below, return_debug=True)
+        self.assertIsNone(g)
+        self.assertTrue(any(r == "below" for _, r in rej), rej)
+
+        # 4. tall vertical obstacle
+        d_tall = fdepth.copy()
+        d_tall[355:395, 250:370] = 1.55
+        d_tall[320:355, 250:370] = 1.56
+        g, rej = gp.find_orbbec(img, d_tall, return_debug=True)
+        self.assertIsNone(g)
+
+        # 5. edge margin guard
+        edge_img = floor.copy()
+        cv2.rectangle(edge_img, (0, 350), (95, 395), (235, 235, 235), -1)
+        g, rej = gp.find_orbbec(edge_img, fdepth, edge_margin=6, return_debug=True)
+        self.assertIsNone(g)
+        self.assertTrue(any(r == "edge" for _, r in rej), rej)
+
+
+class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
+    def test_arena_mask_and_world_gate(self):
+        grid = np.full((30, 30), -1, dtype=np.int8)
+        grid[2:22, 2:22] = 0
+        grid[1, 1:23] = 100
+        grid[22, 1:23] = 100
+        grid[1:23, 1] = 100
+        grid[1:23, 22] = 100
+        # Disconnected pocket outside cardboard wall
+        grid[24:28, 24:28] = 0
+
+        mask = tm.build_arena_mask(grid, 0.05, (6, 6), wall_margin=0.15)
+        self.assertIsNotNone(mask)
+        self.assertTrue(mask[10, 10])
+        self.assertFalse(mask[26, 26], "Outside pocket must not be inside arena mask")
+        self.assertFalse(mask[2, 2], "Cells adjacent to wall should be eroded")
+
+        # Robot at (0.5, 0.5) yaw=0 looking inside vs through wall
+        self.assertTrue(tm.is_in_arena(mask, 0.0, 0.0, 0.05, 0.45, 0.45, 0.0, 0.30, 0.0))
+        self.assertFalse(tm.is_in_arena(mask, 0.0, 0.0, 0.05, 0.45, 0.45, 0.0, 0.90, 0.0))
+        self.assertFalse(tm.is_in_arena(mask, 0.0, 0.0, 0.05, 0.45, 0.45, 0.0, 2.00, 0.0))
+
+    def test_waypoint_yaws_serpentine(self):
+        pts = [(4, 4), (4, 14), (10, 14), (10, 4)]
+        yaws = tm.waypoint_yaws(pts, 0.0, 0.0, 0.05)
+        self.assertEqual(len(yaws), len(pts))
+        self.assertAlmostEqual(yaws[0], 0.0, places=5)
+        self.assertAlmostEqual(yaws[1], math.pi / 2.0, places=5)
+        self.assertAlmostEqual(abs(yaws[2]), math.pi, places=5)
+        self.assertAlmostEqual(yaws[3], yaws[2], places=5)
+
+    def test_temporal_gate_rejects_oscillation_and_locks_stable_target(self):
+        gate = tm.TemporalGarmentGate(orb_hits_req=4, wri_hits_req=3, max_dx=70.0, max_dy=45.0)
+        # Jumping decoys across frames must keep resetting hit counter to 1
+        self.assertFalse(gate.update({"cx": 80, "cy": 380, "color": "light"}, None))
+        self.assertFalse(gate.update({"cx": 420, "cy": 370, "color": "light"}, None))
+        self.assertEqual(gate.orb_hits, 1)
+        self.assertFalse(gate.update({"cx": 420, "cy": 370, "color": "dark"}, None))
+        self.assertEqual(gate.orb_hits, 1)
+
+        # Stable shirt across 4 consecutive frames triggers
+        trig = False
+        for dx in (0, 6, -4, 5):
+            trig = gate.update({"cx": 300 + dx, "cy": 375, "color": "light"}, None)
+        self.assertTrue(trig)
+        self.assertEqual(gate.orb_hits, 4)
+
+    def test_resolve_loops_and_finish_map_flag(self):
+        self.assertEqual(tm.resolve_loops("auto", None), 0)
+        self.assertEqual(tm.resolve_loops("patrol-pick", None), 1)
+        self.assertEqual(tm.resolve_loops("auto", 2), 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            old_root = tm.ROOT
+            old_argv = sys.argv[:]
+            try:
+                tm.ROOT = pathlib.Path(tmp)
+                (tm.ROOT / "mission.mode").write_text("auto arena_day2")
+                sys.argv = ["team2_mission.py", "finish-map", "arena_day2"]
+                tm.main()
+                self.assertTrue((tm.ROOT / "finish_map.flag").exists())
+
+                (tm.ROOT / "finish_map.flag").unlink()
+                sys.argv = ["team2_mission.py", "save", "arena_day2"]
+                tm.main()
+                self.assertTrue((tm.ROOT / "finish_map.flag").exists())
+            finally:
+                tm.ROOT = old_root
+                sys.argv = old_argv
+
+    def test_tf_math_and_launch_files(self):
+        tm.self_check()
+        gp.self_check()
+        gmb.self_check()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

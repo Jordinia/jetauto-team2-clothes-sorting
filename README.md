@@ -12,10 +12,10 @@ NTU Robotics (`CSIE5047`) Team 2 codebase and field runbooks for the **Hiwonder 
 | `team2_garment_macro_backup.py` | Interactive (`w/s/a/d`, `g` auto-nudge, `t`/`y`) and `--auto-approach` fallback pick controller. |
 | `team2_manual_arm_wasd.py` | Safe manual base WASD, joint nudges, and `t`/`y` 1-button pick/drop macros. |
 | `team2_return_and_drop_basket.py` | Return-and-drop sequence (`center -> stretch +30.4 cm -> open -> compact`). |
-| `team2_autonomous_mission/` | ROS 1 Catkin overlay (`explore-pick`, `patrol-pick`, `save`, `stop`, `maps`) with `safe_footprint_override.yaml`. |
+| `team2_autonomous_mission/` | ROS 1 Catkin overlay (`auto`, `explore-pick`, `patrol-pick`, `finish-map`, `save`, `stop`, `maps`) with `safe_footprint_override.yaml` and split `slam_patrol` / `explore_only` launches. |
 | `wsl2_slam_rviz2_bridge.py` | ROS 1 (`rosbridge :9090`) to ROS 2 Jazzy (`rviz2`) live `/map`, `/scan`, `/tf`, `/odom` bridge. |
 | `jetauto_slam_ros2.rviz` | Preconfigured RViz2 layout (`Fixed Frame: map`). |
-| `tools/` | Calibration and dataset capture utilities (`capture_frames.py`, `laptop_dataset_recorder.py`, `team2_floor_grid_calibration.py`). |
+| `tools/` | Calibration, dataset capture utilities (`capture_frames.py`, `laptop_dataset_recorder.py`), and offline vision/mission regression tests (`test_mission_and_vision.py`). |
 | `archive/` | Early prototypes (`team2_clothes_sorter.py`, `teammate_test/team2_garment_pick.py`). |
 | `dataset/` | Offline regression test images (`23` files). |
 | `docs/` | Field guides, bring-up runbook, CLI reference, and lab session logs. |
@@ -50,7 +50,23 @@ scp -r team2_autonomous_mission jetauto@<ROBOT_IP>:/home/jetauto/team2_ws/src/
 ssh -t jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; chmod +x ~/team2_ws/scripts/*.py ~/team2_ws/src/team2_autonomous_mission/scripts/team2_mission.py; cd ~/team2_ws && catkin_make'"
 ```
 
-### 4. Standalone Garment Pick
+### 4. One-Command Autonomous Map -> Patrol -> Garment Pick (`auto`)
+Keep the arena clear until `[AUTO] Phase 3: Entering looping patrol` prints, then toss garments onto the floor:
+
+```powershell
+# Map automatically -> save map -> loop patrol continuously & pick thrown garments (Ctrl+C or `stop` to exit)
+ssh -t jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; source ~/team2_ws/devel/setup.zsh; rosrun team2_autonomous_mission team2_mission.py auto arena_dec2 --rosbridge'"
+
+# Optional: wait for Enter at startup, return to (0,0) after mapping and after each grab, and keep patrolling
+ssh -t jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; source ~/team2_ws/devel/setup.zsh; rosrun team2_autonomous_mission team2_mission.py auto arena_dec2 --wait-enter --return-origin --return-after-pick --continue-after-pick --rosbridge'"
+
+# End mapping early from a second terminal and transition straight to patrol
+ssh jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; source ~/team2_ws/devel/setup.zsh; rosrun team2_autonomous_mission team2_mission.py finish-map arena_dec2'"
+```
+
+Live debug stream (with orange reject tags): `http://<ROBOT_IP>:8080/stream_viewer?topic=/team2_mission/image_result`. See [docs/2026-12-02-auto-map-patrol-pick-runbook.md](docs/2026-12-02-auto-map-patrol-pick-runbook.md) for all flags and fallback modes.
+
+### 5. Standalone Garment Pick
 ```powershell
 # Terminal 1: base sensors + arm
 ssh -t jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; roslaunch jetauto_slam jetauto_robot.launch robot_name:=/ master_name:=/ set_pose:=false'"
@@ -62,7 +78,7 @@ ssh -t jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; rosrun web_video_server web_
 ssh -t jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; python3 /home/jetauto/team2_ws/scripts/team2_garment_pick.py --grip 700'"
 ```
 
-### 5. Manual SLAM + Live WSL2 RViz2 + Patrol
+### 6. Manual SLAM + Live WSL2 RViz2 + Patrol
 ```powershell
 # Terminal 1: SLAM
 ssh -t jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; roslaunch jetauto_slam slam.launch robot_name:=/ master_name:=/ use_joy:=false'"
@@ -88,6 +104,7 @@ ssh -t jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; source ~/team2_ws/devel/setu
 ## Documentation (`docs/`)
 
 - [START-HERE.md](docs/START-HERE.md) — Hardware status, onboarding, and safe WASD rules.
+- [2026-12-02-auto-map-patrol-pick-runbook.md](docs/2026-12-02-auto-map-patrol-pick-runbook.md) — Continuous `auto` map -> patrol -> pick workflow, vision reject tags, and Dec 2 field runbook.
 - [monday-lab-test-plan-and-integrated-runbook.md](docs/monday-lab-test-plan-and-integrated-runbook.md) — Bring-up, Stages 1–5, and full CLI argument reference.
 - [slam-mapping-and-camera-streaming-guide.md](docs/slam-mapping-and-camera-streaming-guide.md) — Manual Gmapping SLAM, `web_video_server`, and map saving.
 - [manual-arm-wasd-and-dataset-capture-guide.md](docs/manual-arm-wasd-and-dataset-capture-guide.md) — Manual arm control, `t`/`y` macros, and dataset snapshots.
