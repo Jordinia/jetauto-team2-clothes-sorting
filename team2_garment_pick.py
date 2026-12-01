@@ -59,6 +59,13 @@ CARRY_POSES = {
     "compact": {2: 700, 3: 15, 4: 290, 5: 500},   # Compact folded pose (wider ID4=290)
 }
 
+DROP_POSES = {
+    "basket": {2: 160, 3: 500, 4: 500, 5: 500},      # x=0.427m (+30.4cm ahead of bumper), z=0.290m
+    "low": {2: 130, 3: 450, 4: 480, 5: 500},         # x=0.423m (+30.0cm ahead of bumper), z=0.159m
+    "full-horiz": {2: 125, 3: 500, 4: 500, 5: 500},  # x=0.432m (+30.9cm ahead of bumper), z=0.227m
+    "high-basket": {2: 210, 3: 490, 4: 500, 5: 500}, # x=0.409m (+28.6cm ahead of bumper), z=0.366m
+}
+
 # ---------------- vision & control tuning ----------------
 DARK_DL = -48
 DARK_MAX_L = 65
@@ -534,6 +541,33 @@ def execute_grab_sequence(rospy, joints_pub, pick_pose, carry_pose, grip_pulse, 
         send_servos(joints_pub, ((1, target_j1),), dur_s)
         rospy.sleep(dur_s + 0.3)
     return True
+
+
+def execute_drop_sequence(rospy, joints_pub, drop_pose, grip_pulse, dur_s=2, return_pose=None):
+    """Center base, stretch forward, release gripper, and fold arm back to observe pose."""
+    dur = max(1, int(round(dur_s)))
+    print("[DROP] Stage 1/4: Rotating base to CENTER (J1=%d) in high carry..." % J1_CENTER, flush=True)
+    send_arm_pose(joints_pub, J1_CENTER, CARRY_POSES["high"], grip_pulse, dur)
+    rospy.sleep(dur + 0.35)
+    if rospy.is_shutdown():
+        return False
+
+    print("[DROP] Stage 2/4: Stretching forward over (0, 0, 0) drop spot...", flush=True)
+    send_arm_pose(joints_pub, J1_CENTER, drop_pose, grip_pulse, dur)
+    rospy.sleep(dur + 0.35)
+    if rospy.is_shutdown():
+        return False
+
+    print("[DROP] Stage 3/4: Opening gripper (ID 10=%d)..." % GRIPPER_MIN, flush=True)
+    send_servos(joints_pub, ((10, GRIPPER_MIN),), 1)
+    rospy.sleep(1.35)
+    if rospy.is_shutdown():
+        return False
+
+    print("[DROP] Stage 4/4: Returning arm to observe pose...", flush=True)
+    send_arm_pose(joints_pub, J1_CENTER, return_pose or POSE_OBSERVE, GRIPPER_MIN, dur)
+    rospy.sleep(dur + 0.35)
+    return not rospy.is_shutdown()
 
 
 def parse_args():

@@ -233,6 +233,29 @@ def is_in_arena(arena_mask, origin_x, origin_y, resolution, robot_x, robot_y, ro
     return bool(arena_mask[iy, ix])
 
 
+def is_in_drop_zone(drop_zones, radius_m, robot_x, robot_y, robot_yaw, ahead_m, bearing):
+    """Return True if projected `(ahead_m, bearing)` falls within `radius_m` of any dropped garment point."""
+    if not drop_zones or ahead_m is None or ahead_m <= 0.0 or radius_m <= 0.0:
+        return False
+    theta = robot_yaw + bearing
+    wx = robot_x + ahead_m * math.cos(theta)
+    wy = robot_y + ahead_m * math.sin(theta)
+    return any(math.hypot(wx - dx, wy - dy) <= radius_m for dx, dy in drop_zones)
+
+
+def resolve_post_pick(command, return_after_pick, no_return_after_pick, no_drop, continue_after_pick, stop_after_pick):
+    """Resolve `(do_return, do_drop, do_continue)` defaults (`auto` returns, drops at origin, and keeps patrolling)."""
+    if command == "auto":
+        do_return = not bool(no_return_after_pick)
+        do_drop = do_return and (not bool(no_drop))
+        do_continue = not bool(stop_after_pick)
+    else:
+        do_return = bool(return_after_pick) and (not bool(no_return_after_pick))
+        do_drop = do_return and (not bool(no_drop))
+        do_continue = bool(continue_after_pick) and (not bool(stop_after_pick))
+    return do_return, do_drop, do_continue
+
+
 def waypoint_yaws(points, origin_x, origin_y, resolution):
     """Compute smooth path-tangent yaws pointing from each waypoint toward the next."""
     if not points:
@@ -340,7 +363,21 @@ def _publish_overlay(cv2, debug_pub, Image, orb, wrist, g_o, g_w, orb_title, wri
     debug_pub.publish(Image(height=240, width=640, encoding="bgr8", step=640 * 3, data=vis.tobytes()))
 
 
-def _move_to_pose(client, MoveBaseGoal, GoalStatus, rospy, x, y, yaw, timeout_s, scan_time=None):
+def _publish_passive_overlay(cv2, gp, debug_pub, Image, latest, latest_lock, orb_title, wri_title, note):
+    """Publish passive dual-camera overlay frame without triggering detection."""
+    with latest_lock:
+        orb_m = latest.get(gp.ORB_RGB)
+        wri_m = latest.get(gp.WRIST)
+    if orb_m is None or wri_m is None:
+        return
+    orb = gp.ros_image_to_bgr(orb_m)
+    wrist = gp.ros_image_to_bgr(wri_m)
+    if orb is None or wrist is None:
+        return
+    _publish_overlay(cv2, debug_pub, Image, orb, wrist, None, None, (gp.draw, orb_title), wri_title, note)
+
+
+def _move_to_pose(client, MoveBaseGoal, GoalStatus, rospy, x, y, yaw, timeout_s, scan_time=None, on_tick=None):
     """Navigate with move_base to `(x, y, yaw)` in map frame; return True on success."""
     goal = MoveBaseGoal()
     goal.target_pose.header.frame_id = "map"
@@ -358,6 +395,8 @@ def _move_to_pose(client, MoveBaseGoal, GoalStatus, rospy, x, y, yaw, timeout_s,
         if scan_time is not None and scan_time[0] > 0.0 and (time.monotonic() - scan_time[0]) > 4.0:
             client.cancel_goal()
             raise RuntimeError("LiDAR data stale during return transit")
+        if on_tick is not None:
+            on_tick()
         if time.monotonic() > deadline:
             client.cancel_goal()
             client.wait_for_result(rospy.Duration(2.0))
@@ -367,7 +406,7 @@ def _move_to_pose(client, MoveBaseGoal, GoalStatus, rospy, x, y, yaw, timeout_s,
 
 def _run_approach_and_pick(
     args, gp, gmb, rospy, latest, latest_lock, joints_pub, cmd_pub, debug_pub, state,
-    wrist_floor_lab, Image, Twist, orb_floor_lab=None, arena_ctx=None, search_timeout=None
+    wrist_floor_lab, Image, Twist, orb_floor_lab=None, arena_ctx=None, search_timeout=None, drop_zones=None
 ):
     """Take exclusive cmd_vel ownership after move_base stops and execute garment pick."""
     import cv2
@@ -455,11 +494,16 @@ def _run_approach_and_pick(
                     a_mask, ox, oy, a_res, tf_edges, tf_lock = arena_ctx
                     with tf_lock:
                         tf_cur = _resolve_tf_chain(tf_edges, "map", "base_footprint")
-                    if tf_cur is not None and not is_in_arena(
-                        a_mask, ox, oy, a_res, tf_cur[0], tf_cur[1], tf_to_yaw(tf_cur), g_o["ahead_m"], g_o["bearing"]
-                    ):
-                        orb_rej.append((g_o["box"], "out-map"))
-                        g_o = None
+                    if tf_cur is not None:
+                        ryaw = tf_to_yaw(tf_cur)
+                        if not is_in_arena(a_mask, ox, oy, a_res, tf_cur[0], tf_cur[1], ryaw, g_o["ahead_m"], g_o["bearing"]):
+                            orb_rej.append((g_o["box"], "out-map"))
+                            g_o = None
+                        elif drop_zones is not None and is_in_drop_zone(
+                            drop_zones[0], drop_zones[1], tf_cur[0], tf_cur[1], ryaw, g_o["ahead_m"], g_o["bearing"]
+                        ):
+                            orb_rej.append((g_o["box"], "drop-zone"))
+                            g_o = None
                 if g_o is not None:
                     b = g_o["bearing"]
                     last_orb = (g_o, time.time())
@@ -547,18 +591,16 @@ def _run_patrol_loop(
 
     gate = TemporalGarmentGate()
     cooldown_until = [0.0]
+    drop_exclusions = []
+    drop_ctx = (drop_exclusions, args.drop_zone_radius)
+
+    def transit_tick(stage, note_text):
+        _publish_passive_overlay(cv2, gp, debug_pub, Image, latest, latest_lock, "Orbbec [%s]" % stage, "wrist [%s]" % stage, note_text)
 
     def check_interrupt():
         if args.no_pick or time.monotonic() < cooldown_until[0]:
             if not args.no_pick:
-                with latest_lock:
-                    orb_m = latest.get(gp.ORB_RGB)
-                    wri_m = latest.get(gp.WRIST)
-                if orb_m is not None and wri_m is not None:
-                    orb = gp.ros_image_to_bgr(orb_m)
-                    wrist = gp.ros_image_to_bgr(wri_m)
-                    if orb is not None and wrist is not None:
-                        _publish_overlay(cv2, debug_pub, Image, orb, wrist, None, None, (gp.draw, "Orbbec [cooldown]"), "wrist [cooldown]", "cooldown")
+                transit_tick("cooldown", "cooldown")
             return False
         with latest_lock:
             orb_m = latest.get(gp.ORB_RGB)
@@ -572,16 +614,22 @@ def _run_patrol_loop(
         if orb is None or wrist is None or depth is None:
             return False
 
+        with tf_lock:
+            tf_cur = _resolve_tf_chain(tf_edges, "map", "base_footprint")
         g_o, orb_rej = gp.find_orbbec(orb, depth, floor_lab=orb_floor_lab, edge_margin=6, return_debug=True)
-        if g_o is not None and g_o.get("ahead_m") is not None:
-            with tf_lock:
-                tf_cur = _resolve_tf_chain(tf_edges, "map", "base_footprint")
-            if tf_cur is not None and not is_in_arena(
-                arena_mask, x0, y0, res, tf_cur[0], tf_cur[1], tf_to_yaw(tf_cur), g_o["ahead_m"], g_o["bearing"]
-            ):
+        if g_o is not None and g_o.get("ahead_m") is not None and tf_cur is not None:
+            ryaw = tf_to_yaw(tf_cur)
+            if not is_in_arena(arena_mask, x0, y0, res, tf_cur[0], tf_cur[1], ryaw, g_o["ahead_m"], g_o["bearing"]):
                 orb_rej.append((g_o["box"], "out-map"))
                 g_o = None
+            elif is_in_drop_zone(drop_exclusions, args.drop_zone_radius, tf_cur[0], tf_cur[1], ryaw, g_o["ahead_m"], g_o["bearing"]):
+                orb_rej.append((g_o["box"], "drop-zone"))
+                g_o = None
+
         g_w = gp.find_wrist(wrist, floor_lab=wrist_floor_lab, min_y=gp.WRIST_MIN_Y)
+        if g_w is not None and drop_exclusions and tf_cur is not None:
+            if any(math.hypot(tf_cur[0] - dx, tf_cur[1] - dy) <= (args.drop_zone_radius + 0.15) for dx, dy in drop_exclusions):
+                g_w = None
         triggered = gate.update(g_o, g_w)
         note = "patrol orb=%d/%d wri=%d/%d" % (gate.orb_hits, gate.orb_hits_req, gate.wri_hits, gate.wri_hits_req)
         _publish_overlay(cv2, debug_pub, Image, orb, wrist, g_o, g_w, (gp.draw, "Orbbec [patrol]", gp.draw_rejects), "wrist [patrol]", note, orb_rej=orb_rej)
@@ -632,21 +680,60 @@ def _run_patrol_loop(
                     picked = _run_approach_and_pick(
                         args, gp, gmb, rospy, latest, latest_lock, joints_pub, cmd_pub, debug_pub, state,
                         wrist_floor_lab, Image, Twist, orb_floor_lab=orb_floor_lab, arena_ctx=arena_ctx,
-                        search_timeout=args.pick_search_timeout,
+                        search_timeout=args.pick_search_timeout, drop_zones=drop_ctx,
                     )
                     print("[PATROL-PICK] Pick result=%s" % picked, flush=True)
+                    post_cooldown = 2.5
                     if picked:
-                        if args.return_after_pick:
-                            print("[PATROL-PICK] Returning to (0, 0) carrying garment...", flush=True)
-                            _move_to_pose(client, MoveBaseGoal, GoalStatus, rospy, 0.0, 0.0, 0.0, args.timeout, scan_time)
-                        if not args.continue_after_pick:
+                        do_return, do_drop, do_continue = resolve_post_pick(
+                            args.command, args.return_after_pick, args.no_return_after_pick,
+                            args.no_drop, args.continue_after_pick, args.stop_after_pick,
+                        )
+                        if do_return:
+                            print("[PATROL-PICK] Returning to (0.0, 0.0, 0.0) carrying garment...", flush=True)
+                            ok_home = _move_to_pose(
+                                client, MoveBaseGoal, GoalStatus, rospy, 0.0, 0.0, 0.0,
+                                max(args.timeout, 45.0), scan_time,
+                                on_tick=lambda: transit_tick("return", "returning garment to (0,0,0)"),
+                            )
+                            tf_home = _lookup_tf_blocking(tf_edges, tf_lock, rospy, timeout_s=2.0)
+                            dist_home = math.hypot(tf_home[0], tf_home[1]) if tf_home is not None else 999.0
+                            if (not ok_home) and dist_home > 0.55 and not rospy.is_shutdown():
+                                print("[PATROL-PICK] Retrying return to (0,0,0) (dist=%.2fm)..." % dist_home, flush=True)
+                                ok_home = _move_to_pose(
+                                    client, MoveBaseGoal, GoalStatus, rospy, 0.0, 0.0, 0.0,
+                                    30.0, scan_time,
+                                    on_tick=lambda: transit_tick("return", "retrying return to (0,0,0)"),
+                                )
+                                tf_home = _lookup_tf_blocking(tf_edges, tf_lock, rospy, timeout_s=2.0)
+                                dist_home = math.hypot(tf_home[0], tf_home[1]) if tf_home is not None else 999.0
+                            if do_drop:
+                                if ok_home or dist_home <= 0.55:
+                                    transit_tick("drop", "dropping garment at (0,0,0)")
+                                    grip_pulse = gp.clamp(args.grip, gp.GRIPPER_MIN, gp.GRIPPER_MAX)
+                                    gp.execute_drop_sequence(
+                                        rospy, joints_pub, gp.DROP_POSES[args.drop_preset],
+                                        grip_pulse, 2, return_pose=gmb.POSE_OBSERVE_WRIST,
+                                    )
+                                    if tf_home is not None:
+                                        hyaw = tf_to_yaw(tf_home)
+                                        drop_exclusions.append((tf_home[0] + 0.35 * math.cos(hyaw), tf_home[1] + 0.35 * math.sin(hyaw)))
+                                    else:
+                                        drop_exclusions.append((0.35, 0.0))
+                                    post_cooldown = 6.0
+                                    print("[PATROL-PICK] Dropped garment near (0,0,0); drop_exclusions=%d" % len(drop_exclusions), flush=True)
+                                else:
+                                    print("[PATROL-PICK] WARNING: Still %.2fm from (0,0,0); holding garment without dropping." % dist_home, flush=True)
+                                    if not do_continue:
+                                        return
+                        if not do_continue:
                             return
                     else:
                         print("[PATROL-PICK] Resetting observe pose and resuming patrol...", flush=True)
                         gp.send_arm_pose(joints_pub, gmb.J1_CENTER, gmb.POSE_OBSERVE_WRIST, gmb.GRIPPER_MIN, 2)
                         time.sleep(2.2)
                     gate.reset()
-                    cooldown_until[0] = time.monotonic() + 2.5
+                    cooldown_until[0] = time.monotonic() + post_cooldown
                     interrupted = True
                     break
                 if time.monotonic() > g_deadline:
@@ -672,8 +759,13 @@ def self_check():
 
     pkg_dir = Path(__file__).resolve().parent.parent
     gp, gmb = _load_team2_modules()
-    assert hasattr(gp, "find_orbbec") and hasattr(gp, "find_wrist") and hasattr(gp, "draw_rejects")
+    assert hasattr(gp, "find_orbbec") and hasattr(gp, "find_wrist") and hasattr(gp, "draw_rejects") and hasattr(gp, "execute_drop_sequence")
     assert hasattr(gmb, "macro_take_and_carry_right")
+    assert resolve_post_pick("auto", False, False, False, False, False) == (True, True, True)
+    assert resolve_post_pick("auto", False, True, False, False, True) == (False, False, False)
+    assert resolve_post_pick("patrol-pick", False, False, False, False, False) == (False, False, False)
+    assert is_in_drop_zone([(0.35, 0.0)], 0.55, 0.0, 0.0, 0.0, 0.40, 0.0)
+    assert not is_in_drop_zone([(0.35, 0.0)], 0.55, 0.0, 0.0, 0.0, 1.50, 0.0)
 
     # Test route() on a 40x40 synthetic map with central obstacle block
     grid = np.zeros((40, 40), dtype=np.int8)
@@ -764,7 +856,12 @@ def parse_args():
     p.add_argument("--explore-timeout", type=float, default=120.0, help="Max Phase 1 mapping seconds in auto mode before transitioning to patrol (default: 120)")
     p.add_argument("--min-frontier", type=float, default=0.65, help="explore_lite min_frontier_size m for auto mode (default: 0.65)")
     p.add_argument("--return-origin", action="store_true", help="Navigate back to (0, 0, 0) between auto mapping and patrol")
-    p.add_argument("--return-after-pick", action="store_true", help="Navigate back to (0, 0, 0) after grabbing a garment")
+    p.add_argument("--return-after-pick", action="store_true", help="Navigate back to (0, 0, 0) after grabbing a garment (default on in auto)")
+    p.add_argument("--no-return-after-pick", action="store_true", help="Stay at pick spot instead of returning to (0, 0, 0) in auto mode")
+    p.add_argument("--no-drop", action="store_true", help="Return to (0, 0, 0) holding garment without stretching/releasing")
+    p.add_argument("--stop-after-pick", action="store_true", help="Stop mission after first pick+return instead of continuing patrol in auto mode")
+    p.add_argument("--drop-preset", choices=["basket", "low", "full-horiz", "high-basket"], default="basket", help="Forward drop pose preset at (0, 0, 0) (default: basket)")
+    p.add_argument("--drop-zone-radius", type=float, default=0.55, help="Exclusion radius m around (0, 0) dropped garments (default: 0.55)")
     p.add_argument("--arena-margin", type=float, default=0.20, help="Inside-map wall margin m for filtering off-arena false detections (default: 0.20)")
     p.add_argument("--pick-search-timeout", type=float, default=25.0, help="Max seconds in [pick:search] before resuming patrol (default: 25)")
     p.add_argument("--no-web-video", action="store_true", help="Disable bundled web_video_server node")
@@ -778,7 +875,7 @@ def parse_args():
     p.add_argument("--grip", type=int, default=700, help="Gripper close pulse [200..700] (default: 700)")
     p.add_argument("--tol-x", type=int, default=28, help="Wrist stop x tolerance px (default: 28)")
     p.add_argument("--tol-y", type=int, default=24, help="Wrist stop y tolerance px (default: 24)")
-    p.add_argument("--continue-after-pick", action="store_true", help="Resume remaining patrol waypoints after grab")
+    p.add_argument("--continue-after-pick", action="store_true", help="Resume remaining patrol waypoints after grab (default on in auto)")
     return p.parse_args()
 
 
@@ -804,6 +901,7 @@ def main():
         or args.loops < 0
         or args.start_delay < 0
         or args.arena_margin < 0
+        or args.drop_zone_radius <= 0
         or args.pick_search_timeout <= 0
     ):
         raise SystemExit("Invalid numeric settings")
@@ -1130,7 +1228,13 @@ def main():
             # Phase 2: optional return to origin (0, 0, 0)
             if args.return_origin:
                 print("[AUTO] Phase 2: Returning to origin (0.0, 0.0, 0.0)...", flush=True)
-                ok_home = _move_to_pose(client, MoveBaseGoal, GoalStatus, rospy, 0.0, 0.0, 0.0, args.timeout, scan_time)
+                ok_home = _move_to_pose(
+                    client, MoveBaseGoal, GoalStatus, rospy, 0.0, 0.0, 0.0, args.timeout, scan_time,
+                    on_tick=lambda: None if args.no_pick else _publish_passive_overlay(
+                        cv2, gp, debug_pub, Image, latest, latest_lock,
+                        "Orbbec [origin]", "wrist [origin]", "Phase 2 returning to (0,0,0)",
+                    ),
+                )
                 print("[AUTO] Return to origin %s" % ("succeeded" if ok_home else "timed out; starting patrol from current pose"), flush=True)
 
             # Phase 3: enter serpentine patrol on live /map while sensors keep streaming

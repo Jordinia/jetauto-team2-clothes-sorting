@@ -213,6 +213,74 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
                 tm.ROOT = old_root
                 sys.argv = old_argv
 
+    def test_post_pick_drop_zone_and_drop_sequence(self):
+        self.assertEqual(tm.resolve_post_pick("auto", False, False, False, False, False), (True, True, True))
+        self.assertEqual(tm.resolve_post_pick("auto", False, True, False, False, False), (False, False, True))
+        self.assertEqual(tm.resolve_post_pick("auto", False, False, True, False, False), (True, False, True))
+        self.assertEqual(tm.resolve_post_pick("auto", False, False, False, False, True), (True, True, False))
+        self.assertEqual(tm.resolve_post_pick("patrol-pick", False, False, False, False, False), (False, False, False))
+        self.assertEqual(tm.resolve_post_pick("patrol-pick", True, False, False, True, False), (True, True, True))
+
+        zones = [(0.35, 0.0)]
+        self.assertTrue(tm.is_in_drop_zone(zones, 0.55, 0.0, 0.0, 0.0, 0.40, 0.0))
+        self.assertFalse(tm.is_in_drop_zone(zones, 0.55, 0.0, 0.0, 0.0, 1.40, 0.0))
+        self.assertFalse(tm.is_in_drop_zone([], 0.55, 0.0, 0.0, 0.0, 0.40, 0.0))
+
+        # Test execute_drop_sequence end-to-end with stub ROS + servo msg modules
+        import types
+        published = []
+
+        class StubMsgPkg(types.ModuleType):
+            pass
+
+        class RawIdPosDur(object):
+            def __init__(self, id=0, position=0, duration=1):
+                self.id = id
+                self.position = position
+                self.duration = duration
+
+        class MultiRawIdPosDur(object):
+            def __init__(self, id_pos_dur_list=None):
+                self.id_pos_dur_list = id_pos_dur_list or []
+
+        class StubPub(object):
+            def publish(self, msg):
+                published.append([(item.id, item.position, item.duration) for item in msg.id_pos_dur_list])
+
+        class StubRospy(object):
+            def sleep(self, _dt):
+                return None
+
+            def is_shutdown(self):
+                return False
+
+        pkg_root = StubMsgPkg("hiwonder_servo_msgs")
+        pkg_msg = StubMsgPkg("hiwonder_servo_msgs.msg")
+        pkg_msg.RawIdPosDur = RawIdPosDur
+        pkg_msg.MultiRawIdPosDur = MultiRawIdPosDur
+        prev_root = sys.modules.get("hiwonder_servo_msgs")
+        prev_msg = sys.modules.get("hiwonder_servo_msgs.msg")
+        try:
+            sys.modules["hiwonder_servo_msgs"] = pkg_root
+            sys.modules["hiwonder_servo_msgs.msg"] = pkg_msg
+            ok = gp.execute_drop_sequence(StubRospy(), StubPub(), gp.DROP_POSES["basket"], 700, dur_s=2)
+            self.assertTrue(ok)
+        finally:
+            if prev_root is None:
+                sys.modules.pop("hiwonder_servo_msgs", None)
+            else:
+                sys.modules["hiwonder_servo_msgs"] = prev_root
+            if prev_msg is None:
+                sys.modules.pop("hiwonder_servo_msgs.msg", None)
+            else:
+                sys.modules["hiwonder_servo_msgs.msg"] = prev_msg
+
+        self.assertEqual(len(published), 4)
+        self.assertEqual(dict((sid, pos) for sid, pos, _ in published[0]), {1: 500, 2: 375, 3: 435, 4: 575, 5: 500, 10: 700})
+        self.assertEqual(dict((sid, pos) for sid, pos, _ in published[1]), {1: 500, 2: 160, 3: 500, 4: 500, 5: 500, 10: 700})
+        self.assertEqual(published[2], [(10, 200, 1)])
+        self.assertEqual(dict((sid, pos) for sid, pos, _ in published[3]), {1: 500, 2: 700, 3: 15, 4: 215, 5: 500, 10: 200})
+
     def test_tf_math_and_launch_files(self):
         tm.self_check()
         gp.self_check()

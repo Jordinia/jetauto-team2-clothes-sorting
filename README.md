@@ -13,6 +13,7 @@ NTU Robotics (`CSIE5047`) Team 2 codebase and field runbooks for the **Hiwonder 
 | `team2_manual_arm_wasd.py` | Safe manual base WASD, joint nudges, and `t`/`y` 1-button pick/drop macros. |
 | `team2_return_and_drop_basket.py` | Return-and-drop sequence (`center -> stretch +30.4 cm -> open -> compact`). |
 | `team2_autonomous_mission/` | ROS 1 Catkin overlay (`auto`, `explore-pick`, `patrol-pick`, `finish-map`, `save`, `stop`, `maps`) with `safe_footprint_override.yaml` and split `slam_patrol` / `explore_only` launches. |
+| `run_lab_demo.ps1` | Windows one-command launcher: stops `start_app_node`, optionally deploys, starts `auto` on JetAuto, opens WSL2 RViz2 + bridge, and opens browser video. |
 | `wsl2_slam_rviz2_bridge.py` | ROS 1 (`rosbridge :9090`) to ROS 2 Jazzy (`rviz2`) live `/map`, `/scan`, `/tf`, `/odom` bridge. |
 | `jetauto_slam_ros2.rviz` | Preconfigured RViz2 layout (`Fixed Frame: map`). |
 | `tools/` | Calibration, dataset capture utilities (`capture_frames.py`, `laptop_dataset_recorder.py`), and offline vision/mission regression tests (`test_mission_and_vision.py`). |
@@ -50,21 +51,28 @@ scp -r team2_autonomous_mission jetauto@<ROBOT_IP>:/home/jetauto/team2_ws/src/
 ssh -t jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; chmod +x ~/team2_ws/scripts/*.py ~/team2_ws/src/team2_autonomous_mission/scripts/team2_mission.py; cd ~/team2_ws && catkin_make'"
 ```
 
-### 4. One-Command Autonomous Map -> Patrol -> Garment Pick (`auto`)
-Keep the arena clear until `[AUTO] Phase 3: Entering looping patrol` prints, then toss garments onto the floor:
+### 4. One-Command Autonomous Map -> Patrol -> Pick -> Return to `(0, 0, 0)` (`auto`)
+Keep the arena clear until `[AUTO] Phase 3: Entering looping patrol` prints, then toss garments onto the floor. In `auto` mode, each picked garment is carried back to `(0, 0, 0)`, dropped in front of origin (`--drop-preset basket`), excluded from re-picking (`--drop-zone-radius 0.55`), and patrol resumes automatically:
 
 ```powershell
-# Map automatically -> save map -> loop patrol continuously & pick thrown garments (Ctrl+C or `stop` to exit)
-ssh -t jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; source ~/team2_ws/devel/setup.zsh; rosrun team2_autonomous_mission team2_mission.py auto arena_dec2 --rosbridge'"
+# Recommended on Windows laptop: pre-flight + deploy + JetAuto `auto` + live browser video + WSL2 RViz2
+.\run_lab_demo.ps1 -Deploy
 
-# Optional: wait for Enter at startup, return to (0,0) after mapping and after each grab, and keep patrolling
-ssh -t jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; source ~/team2_ws/devel/setup.zsh; rosrun team2_autonomous_mission team2_mission.py auto arena_dec2 --wait-enter --return-origin --return-after-pick --continue-after-pick --rosbridge'"
+# Daily run after already deployed:
+.\run_lab_demo.ps1
 
-# End mapping early from a second terminal and transition straight to patrol
-ssh jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; source ~/team2_ws/devel/setup.zsh; rosrun team2_autonomous_mission team2_mission.py finish-map arena_dec2'"
+# Second terminal helpers: end mapping early or stop mission
+.\run_lab_demo.ps1 -FinishMap -MapName arena_dec2
+.\run_lab_demo.ps1 -Stop
 ```
 
-Live debug stream (with orange reject tags): `http://<ROBOT_IP>:8080/stream_viewer?topic=/team2_mission/image_result`. See [docs/2026-12-02-auto-map-patrol-pick-runbook.md](docs/2026-12-02-auto-map-patrol-pick-runbook.md) for all flags and fallback modes.
+Or run the mission directly via SSH (defaults to return + drop + loop):
+
+```powershell
+ssh -t jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; source ~/team2_ws/devel/setup.zsh; rosrun team2_autonomous_mission team2_mission.py auto arena_dec2 --rosbridge'"
+```
+
+Live debug stream (with orange reject tags): `http://<ROBOT_IP>:8080/stream_viewer?topic=/team2_mission/image_result`. See [docs/2026-12-02-auto-map-patrol-pick-runbook.md](docs/2026-12-02-auto-map-patrol-pick-runbook.md) for all flags, step-by-step viewers, and fallback modes.
 
 ### 5. Standalone Garment Pick
 ```powershell
