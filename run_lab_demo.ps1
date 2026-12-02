@@ -4,7 +4,7 @@ One-command Team 2 lab launcher: starts mission (auto map -> patrol -> pick -> r
 opens WSL2 RViz2 + rosbridge relay, and opens the live camera + rejection overlay in your browser.
 #>
 param(
-    [string]$RobotIp = "10.217.210.240",
+    [string]$RobotIp = "10.29.174.240",
     [string]$MapName = "arena_dec2",
     [switch]$Deploy,
     [switch]$WaitEnter,

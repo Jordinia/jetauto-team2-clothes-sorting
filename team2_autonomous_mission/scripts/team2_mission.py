@@ -198,6 +198,11 @@ def tf_to_yaw(tf_tuple):
     return math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
 
 
+def _angle_diff(a, b):
+    """Shortest signed angle delta in `[-pi, pi]` radians."""
+    return math.atan2(math.sin(a - b), math.cos(a - b))
+
+
 def build_arena_mask(grid, resolution, start_rc, wall_margin=0.20):
     """Build boolean mask of free cells inside the arena reachable from `start_rc`, eroded from walls."""
     free = grid == 0
@@ -818,8 +823,11 @@ def self_check():
         cfg = yaml.safe_load(yaml_text)
         assert cfg["global_costmap"]["footprint"]
         assert cfg["TebLocalPlannerROS"]["footprint_model"]["type"] == "polygon"
+        assert cfg["clearing_rotation_allowed"] is False
+        assert all("rotate_recovery" not in b.get("type", "") for b in cfg.get("recovery_behaviors", []))
     except ImportError:
-        assert "TebLocalPlannerROS:" in yaml_text and "footprint:" in yaml_text
+        assert "TebLocalPlannerROS:" in yaml_text and "footprint:" in yaml_text and "clearing_rotation_allowed: false" in yaml_text
+    assert abs(_angle_diff(math.pi - 0.1, -math.pi + 0.1) + 0.2) < 1e-6
 
     # Validate pure-Python TF chain composition + tf_to_yaw
     s45 = math.sin(math.pi / 4.0)
@@ -853,6 +861,8 @@ def parse_args():
     p.add_argument("--timeout", type=float, default=30.0, help="Per-waypoint move_base timeout s (default: 30)")
     p.add_argument("--start-delay", type=float, default=5.0, help="Countdown seconds before Phase 1 mapping starts moving in auto mode (default: 5)")
     p.add_argument("--wait-enter", action="store_true", help="Wait for Enter before Phase 1 auto mapping starts")
+    p.add_argument("--pullout-dist", type=float, default=0.45, help="Forward pull-out distance m before initial scan/mapping in auto mode (default: 0.45; 0 to skip)")
+    p.add_argument("--no-init-spin", action="store_true", help="Skip the clearance-checked 360 deg scan after forward pull-out")
     p.add_argument("--explore-timeout", type=float, default=120.0, help="Max Phase 1 mapping seconds in auto mode before transitioning to patrol (default: 120)")
     p.add_argument("--min-frontier", type=float, default=0.65, help="explore_lite min_frontier_size m for auto mode (default: 0.65)")
     p.add_argument("--return-origin", action="store_true", help="Navigate back to (0, 0, 0) between auto mapping and patrol")
@@ -879,6 +889,91 @@ def parse_args():
     return p.parse_args()
 
 
+def _startup_pullout_and_scan(
+    args, gp, rospy, cv2, cmd_pub, debug_pub, latest, latest_lock, state, scan_time, tf_edges, tf_lock, Image, Twist
+):
+    """Pull forward off a side wall first, then run a clearance-checked 360 deg LiDAR scan before explore."""
+    def stop_wheels():
+        for _ in range(5):
+            cmd_pub.publish(Twist())
+            time.sleep(0.03)
+
+    def overlay(stage, note):
+        if not args.no_pick:
+            _publish_passive_overlay(cv2, gp, debug_pub, Image, latest, latest_lock, "Orbbec [%s]" % stage, "wrist [%s]" % stage, note)
+
+    if args.pullout_dist > 0.0:
+        tf_start = _lookup_tf_blocking(tf_edges, tf_lock, rospy, timeout_s=2.0)
+        sx, sy = (tf_start[0], tf_start[1]) if tf_start is not None else (0.0, 0.0)
+        vx = 0.14
+        max_t = args.pullout_dist / vx + 2.0
+        print("[AUTO] Pull-out forward %.2fm before mapping (front_min=%.2fm)..." % (args.pullout_dist, state["front_min_m"]), flush=True)
+        t0 = time.monotonic()
+        last_vis = 0.0
+        try:
+            while not rospy.is_shutdown():
+                if (time.monotonic() - scan_time[0]) > 2.0:
+                    raise RuntimeError("LiDAR data stale during startup pull-out")
+                if state["front_min_m"] < 0.38:
+                    print("[AUTO] Pull-out stopped early: front obstacle at %.2fm (< 0.38m)" % state["front_min_m"], flush=True)
+                    break
+                with tf_lock:
+                    cur = _resolve_tf_chain(tf_edges, "map", "base_footprint")
+                if cur is not None and math.hypot(cur[0] - sx, cur[1] - sy) >= args.pullout_dist:
+                    break
+                if (time.monotonic() - t0) >= max_t:
+                    break
+                tw = Twist()
+                tw.linear.x = vx
+                cmd_pub.publish(tw)
+                if (time.monotonic() - last_vis) >= 0.25:
+                    overlay("pullout", "pullout forward")
+                    last_vis = time.monotonic()
+                time.sleep(0.05)
+        finally:
+            stop_wheels()
+        time.sleep(0.4)
+
+    if not args.no_init_spin:
+        if state["all_min_m"] < 0.32:
+            print("[AUTO] Skipping initial 360 scan (nearest obstacle %.2fm < 0.32m)" % state["all_min_m"], flush=True)
+            return
+        print("[AUTO] Running clearance-checked 360 deg scan (nearest obstacle=%.2fm)..." % state["all_min_m"], flush=True)
+        with tf_lock:
+            cur = _resolve_tf_chain(tf_edges, "map", "base_footprint")
+        prev_yaw = tf_to_yaw(cur) if cur is not None else 0.0
+        accum = 0.0
+        t0 = time.monotonic()
+        last_vis = 0.0
+        try:
+            while not rospy.is_shutdown():
+                if (time.monotonic() - scan_time[0]) > 2.0:
+                    raise RuntimeError("LiDAR data stale during initial 360 scan")
+                if state["all_min_m"] < 0.27:
+                    print("[AUTO] Initial 360 scan stopped early: obstacle at %.2fm (< 0.27m)" % state["all_min_m"], flush=True)
+                    break
+                with tf_lock:
+                    cur = _resolve_tf_chain(tf_edges, "map", "base_footprint")
+                if cur is not None:
+                    cur_yaw = tf_to_yaw(cur)
+                    accum += abs(_angle_diff(cur_yaw, prev_yaw))
+                    prev_yaw = cur_yaw
+                    if accum >= 2.0 * math.pi:
+                        break
+                if (time.monotonic() - t0) >= 18.5:
+                    break
+                tw = Twist()
+                tw.angular.z = 0.40
+                cmd_pub.publish(tw)
+                if (time.monotonic() - last_vis) >= 0.25:
+                    overlay("scan360", "initial 360 scan")
+                    last_vis = time.monotonic()
+                time.sleep(0.05)
+        finally:
+            stop_wheels()
+        time.sleep(0.4)
+
+
 def resolve_loops(command, loops):
     """Resolve default patrol loop count (`0` infinite in auto mode, `1` in patrol-pick)."""
     if loops is not None:
@@ -900,6 +995,7 @@ def main():
         min(args.spacing, args.clearance, args.timeout, args.explore_timeout, args.min_frontier) <= 0
         or args.loops < 0
         or args.start_delay < 0
+        or args.pullout_dist < 0
         or args.arena_margin < 0
         or args.drop_zone_radius <= 0
         or args.pick_search_timeout <= 0
@@ -1014,7 +1110,7 @@ def main():
 
         latest = {}
         latest_lock = threading.Lock()
-        state = {"near": 0, "scan_blocked": False, "scan_ts": 0.0}
+        state = {"near": 0, "scan_blocked": False, "scan_ts": 0.0, "front_min_m": 99.0, "all_min_m": 99.0}
         scan_time = [0.0]
 
         tf_edges = {}
@@ -1053,8 +1149,11 @@ def main():
             if arr.size == 0:
                 return
             angles = msg.angle_min + np.arange(arr.size, dtype=np.float32) * msg.angle_increment
+            valid_all = arr[np.isfinite(arr) & (arr > msg.range_min) & (arr >= 0.12)]
+            state["all_min_m"] = float(valid_all.min()) if valid_all.size else 99.0
             front = arr[np.abs(angles) <= math.radians(35)]
-            valid = front[np.isfinite(front) & (front > msg.range_min)]
+            valid = front[np.isfinite(front) & (front > msg.range_min) & (front >= 0.12)]
+            state["front_min_m"] = float(valid.min()) if valid.size else 99.0
             state["scan_blocked"] = int(((valid >= gp.SCAN_MIN_M) & (valid <= gp.SCAN_MAX_M)).sum()) >= gp.SCAN_HITS
             state["scan_ts"] = time.time()
 
@@ -1069,7 +1168,7 @@ def main():
             raise RuntimeError("LiDAR data stale (/scan missing; check /dev/lidar and USB power/control)")
 
         if not args.no_web_video:
-            host = os.environ.get("ROS_HOSTNAME") or os.environ.get("ROS_IP") or "10.217.210.240"
+            host = os.environ.get("ROS_HOSTNAME") or os.environ.get("ROS_IP") or "10.29.174.240"
             print("[MISSION] Overlay stream: http://%s:8080/stream_viewer?topic=/team2_mission/image_result" % host, flush=True)
 
         wrist_floor_lab = None
@@ -1168,6 +1267,10 @@ def main():
                     if child.poll() is not None:
                         raise RuntimeError("SLAM navigation launch exited during startup countdown")
                     time.sleep(0.25)
+
+            _startup_pullout_and_scan(
+                args, gp, rospy, cv2, cmd_pub, debug_pub, latest, latest_lock, state, scan_time, tf_edges, tf_lock, Image, Twist
+            )
 
             # Phase 1: frontier exploration with explore_lite (no sensor restart afterwards)
             print("[AUTO] Phase 1: Autonomous mapping (timeout=%.0fs, min_frontier=%.2fm)..." % (args.explore_timeout, args.min_frontier), flush=True)

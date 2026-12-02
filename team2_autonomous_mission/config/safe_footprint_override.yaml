@@ -1,5 +1,13 @@
 # Team 2 safe chassis polygon & TEB overrides for Hiwonder JetAuto Pro (~34 x 26 cm).
 # Overrides vendor defaults (robot_radius: 0.05 m, TEB point / min_obstacle_dist: 0.13 m).
+# Disable blind rotate_recovery so move_base never executes an unguarded 360 spin near walls.
+clearing_rotation_allowed: false
+recovery_behaviors:
+  - name: 'conservative_reset'
+    type: 'clear_costmap_recovery/ClearCostmapRecovery'
+  - name: 'aggressive_reset'
+    type: 'clear_costmap_recovery/ClearCostmapRecovery'
+
 global_costmap:
   footprint: [[-0.18, -0.14], [-0.18, 0.14], [0.18, 0.14], [0.18, -0.14]]
   inflation_layer:
