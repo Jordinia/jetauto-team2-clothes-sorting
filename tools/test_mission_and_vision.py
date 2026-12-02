@@ -281,6 +281,38 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
         self.assertEqual(published[2], [(10, 200, 1)])
         self.assertEqual(dict((sid, pos) for sid, pos, _ in published[3]), {1: 500, 2: 700, 3: 15, 4: 215, 5: 500, 10: 200})
 
+    def test_pullout_home_selection_wrist_gate_and_defaults(self):
+        self.assertEqual(tm.choose_pullout_action(0.80, 0.25, 0.25, 0.0, 0.45), ("forward", 0.45))
+        self.assertEqual(tm.choose_pullout_action(0.24, 0.90, 0.24, 1.4, 0.45), ("reverse", 0.45))
+        self.assertEqual(tm.choose_pullout_action(0.32, 0.34, 0.32, -1.5, 0.45), ("turn_then_forward", -1.5))
+        self.assertEqual(tm.choose_pullout_action(0.28, 0.18, 0.18, 0.0, 0.45), ("forward", 0.15))
+        self.assertEqual(tm.choose_pullout_action(0.18, 0.19, 0.18, 0.0, 0.45), ("none", 0.0))
+
+        grid = np.zeros((30, 30), dtype=np.int8)
+        grid[0, :] = 100
+        grid[:, 0] = 100
+        mask = tm.build_arena_mask(grid, 0.05, (6, 6), wall_margin=0.22)
+        self.assertEqual(tm.select_home_pose(mask, 0.0, 0.0, 0.05, (0.5, 0.5, 0.0)), (0.5, 0.5, 0.0))
+        self.assertEqual(tm.select_home_pose(mask, -0.5, -0.5, 0.05, (0.5, 0.5, 0.0)), (0.0, 0.0, 0.0))
+
+        gate = tm.TemporalGarmentGate()
+        self.assertEqual(tm.WRIST_INTERRUPT_HITS, 2)
+        self.assertFalse(gate.update(None, {"cx": 330, "cy": 260, "color": "dark"}))
+        self.assertTrue(gate.update(None, {"cx": 332, "cy": 280, "color": "dark"}))
+        self.assertEqual(gate.last_source, "wrist")
+        gate.reset()
+        self.assertIsNone(gate.last_source)
+
+        old_argv = sys.argv[:]
+        try:
+            sys.argv = ["team2_mission.py", "auto", "arena_dec2"]
+            parsed = tm.parse_args()
+            self.assertAlmostEqual(parsed.clearance, 0.30)
+            self.assertAlmostEqual(parsed.arena_margin, 0.10)
+            self.assertAlmostEqual(parsed.drop_zone_radius, 0.35)
+        finally:
+            sys.argv = old_argv
+
     def test_tf_math_and_launch_files(self):
         tm.self_check()
         gp.self_check()
