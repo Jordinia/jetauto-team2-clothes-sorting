@@ -30,8 +30,8 @@ import time
 
 import rclpy
 from builtin_interfaces.msg import Time
-from geometry_msgs.msg import TransformStamped
-from nav_msgs.msg import OccupancyGrid, Odometry
+from geometry_msgs.msg import PoseStamped, TransformStamped
+from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import LaserScan
@@ -320,6 +320,30 @@ def parse_odom(raw):
     return msg
 
 
+def parse_path(raw):
+    msg = Path()
+    hdr = raw.get("header", {})
+    msg.header.stamp = to_ros2_time(hdr.get("stamp"))
+    msg.header.frame_id = clean_frame_id(hdr.get("frame_id", "map")) or "map"
+    for item in raw.get("poses", []):
+        ps = PoseStamped()
+        phdr = item.get("header", {})
+        ps.header.stamp = to_ros2_time(phdr.get("stamp")) or msg.header.stamp
+        ps.header.frame_id = clean_frame_id(phdr.get("frame_id", msg.header.frame_id)) or msg.header.frame_id
+        pose = item.get("pose", {})
+        pos = pose.get("position", {})
+        ori = pose.get("orientation", {})
+        ps.pose.position.x = safe_float(pos.get("x"), 0.0)
+        ps.pose.position.y = safe_float(pos.get("y"), 0.0)
+        ps.pose.position.z = safe_float(pos.get("z"), 0.0)
+        ps.pose.orientation.x = safe_float(ori.get("x"), 0.0)
+        ps.pose.orientation.y = safe_float(ori.get("y"), 0.0)
+        ps.pose.orientation.z = safe_float(ori.get("z"), 0.0)
+        ps.pose.orientation.w = safe_float(ori.get("w"), 1.0)
+        msg.poses.append(ps)
+    return msg
+
+
 class RosbridgeToRos2SlamBridge(Node):
     def __init__(self, args):
         super().__init__("jetauto_rosbridge_slam_bridge")
@@ -349,9 +373,11 @@ class RosbridgeToRos2SlamBridge(Node):
         self.pub_tf = self.create_publisher(TFMessage, "/tf", reliable_tf_qos)
         self.pub_scan = self.create_publisher(LaserScan, "/scan", reliable_scan_qos)
         self.pub_odom = self.create_publisher(Odometry, "/odom", reliable_scan_qos)
+        self.pub_patrol_path = self.create_publisher(Path, "/team2_mission/patrol_path", transient_qos)
+        self.pub_global_plan = self.create_publisher(Path, "/move_base/GlobalPlanner/plan", reliable_scan_qos)
 
         self.static_tf_cache = {}
-        self.counts = {"map": 0, "scan": 0, "tf": 0, "tf_static": 0, "odom": 0}
+        self.counts = {"map": 0, "scan": 0, "tf": 0, "tf_static": 0, "odom": 0, "path": 0}
         self.last_map_dims = (0, 0)
 
     def handle_rosbridge_payload(self, payload_text):
@@ -389,6 +415,12 @@ class RosbridgeToRos2SlamBridge(Node):
         elif topic == self.args.odom_topic:
             self.pub_odom.publish(parse_odom(msg_dict))
             self.counts["odom"] += 1
+        elif topic == "/team2_mission/patrol_path":
+            self.pub_patrol_path.publish(parse_path(msg_dict))
+            self.counts["path"] += 1
+        elif topic == "/move_base/GlobalPlanner/plan":
+            self.pub_global_plan.publish(parse_path(msg_dict))
+            self.counts["path"] += 1
 
 
 def subscribe_topics(ws, args):
@@ -403,6 +435,10 @@ def subscribe_topics(ws, args):
          "throttle_rate": 0, "queue_length": 10},
         {"op": "subscribe", "id": "sub_odom", "topic": args.odom_topic, "type": "nav_msgs/Odometry",
          "throttle_rate": 100, "queue_length": 1},
+        {"op": "subscribe", "id": "sub_patrol_path", "topic": "/team2_mission/patrol_path", "type": "nav_msgs/Path",
+         "throttle_rate": 200, "queue_length": 1},
+        {"op": "subscribe", "id": "sub_global_plan", "topic": "/move_base/GlobalPlanner/plan", "type": "nav_msgs/Path",
+         "throttle_rate": 200, "queue_length": 1},
     ]
     for s in subs:
         ws.send_text(json.dumps(s))

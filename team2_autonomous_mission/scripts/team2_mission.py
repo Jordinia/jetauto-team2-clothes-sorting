@@ -588,11 +588,32 @@ def _run_patrol_loop(
     tf_edges, tf_lock, wrist_floor_lab, orb_floor_lab
 ):
     """Execute looping serpentine waypoint patrol with arena-gated garment interrupt and pickup."""
+    from nav_msgs.msg import Path as NavPath
+
     points = route(grid, res, start_rc, args.clearance, args.spacing)
     yaws = waypoint_yaws(points, x0, y0, res)
     arena_mask = build_arena_mask(grid, res, start_rc, args.arena_margin)
     arena_ctx = (arena_mask, x0, y0, res, tf_edges, tf_lock)
     print("[PATROL-PICK] Generated %d patrol waypoints (loops=%s)" % (len(points), "inf" if args.loops == 0 else args.loops), flush=True)
+
+    patrol_path_pub = rospy.Publisher("/team2_mission/patrol_path", NavPath, queue_size=1, latch=True)
+
+    def publish_patrol_path():
+        nav_path = NavPath()
+        nav_path.header.frame_id = "map"
+        nav_path.header.stamp = rospy.Time.now()
+        for (piy, pix), pw_yaw in zip(points, yaws):
+            ps = PoseStamped()
+            ps.header = nav_path.header
+            ps.pose.position.x = x0 + (pix + 0.5) * res
+            ps.pose.position.y = y0 + (piy + 0.5) * res
+            ps.pose.position.z = 0.03
+            ps.pose.orientation.z = math.sin(pw_yaw / 2.0)
+            ps.pose.orientation.w = math.cos(pw_yaw / 2.0)
+            nav_path.poses.append(ps)
+        patrol_path_pub.publish(nav_path)
+
+    publish_patrol_path()
 
     gate = TemporalGarmentGate()
     cooldown_until = [0.0]
@@ -671,6 +692,7 @@ def _run_patrol_loop(
             if time.monotonic() - scan_time[0] > 2.0:
                 raise RuntimeError("LiDAR data stale")
 
+            publish_patrol_path()
             client.send_goal(goal)
             g_deadline = time.monotonic() + args.timeout
             interrupted = False
@@ -1297,6 +1319,10 @@ def main():
                 if explore_proc.poll() is not None:
                     stop_reason = "frontier exploration completed (exit %d)" % explore_proc.returncode
                     break
+                if yaml_path.exists() and pgm_path.exists() and yaml_path.stat().st_size > 0 and pgm_path.stat().st_size > 0:
+                    time.sleep(0.5)
+                    stop_reason = "explore_lite saved completed map"
+                    break
                 if (time.monotonic() - exp_t0) >= args.explore_timeout:
                     stop_reason = "explore-timeout %.0fs reached" % args.explore_timeout
                     break
@@ -1325,8 +1351,11 @@ def main():
             explore_proc = None
             client.cancel_all_goals()
             client.wait_for_result(rospy.Duration(3.0))
-            _save_slam_map(prefix)
-            print("[AUTO] Saved map to %s.{yaml,pgm}" % prefix, flush=True)
+            if yaml_path.exists() and pgm_path.exists() and yaml_path.stat().st_size > 0 and pgm_path.stat().st_size > 0:
+                print("[AUTO] Using map saved by explore_lite: %s.{yaml,pgm}" % prefix, flush=True)
+            else:
+                _save_slam_map(prefix)
+                print("[AUTO] Saved map to %s.{yaml,pgm}" % prefix, flush=True)
 
             # Phase 2: optional return to origin (0, 0, 0)
             if args.return_origin:
