@@ -313,6 +313,31 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
         finally:
             sys.argv = old_argv
 
+    def test_lidar_tf_rotated_and_blind_sector_safety(self):
+        # 180-deg yawed lidar_frame: lidar +/-pi points forward in base_footprint
+        n = 360
+        inc = (2.0 * math.pi) / n
+        angs = -math.pi + np.arange(n, dtype=np.float32) * inc
+        rng = np.full(n, 1.50, dtype=np.float32)
+        rng[np.abs(angs) >= math.radians(150.0)] = 0.25  # wall straight ahead of chassis
+
+        rot180 = (0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+        cl = tm.compute_base_scan_clearances(rng, float(angs[0]), float(inc), 0.10, rot180)
+        self.assertIsNotNone(cl["front_min_m"])
+        self.assertLess(cl["front_min_m"], 0.30)
+        self.assertGreater(cl["back_min_m"], 1.20)
+        act, param = tm.choose_pullout_action(cl["front_min_m"], cl["back_min_m"], cl["all_min_m"], cl["best_open_angle"], 0.45)
+        self.assertEqual((act, param), ("reverse", 0.45))
+
+        # Filtered/NaN blind rear mast sector must stay cautious (0.40, not 99.0) and never win best_open_angle
+        rng_blind = np.full(n, 0.35, dtype=np.float32)
+        rng_blind[np.abs(angs) >= math.radians(110.0)] = np.nan
+        rng_blind[(angs >= math.radians(60.0)) & (angs <= math.radians(105.0))] = 2.20
+        ident = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+        cl_b = tm.compute_base_scan_clearances(rng_blind, float(angs[0]), float(inc), 0.10, ident)
+        self.assertAlmostEqual(cl_b["back_min_m"], 0.40)
+        self.assertTrue(math.radians(50.0) <= cl_b["best_open_angle"] <= math.radians(110.0), cl_b)
+
     def test_tf_math_and_launch_files(self):
         tm.self_check()
         gp.self_check()

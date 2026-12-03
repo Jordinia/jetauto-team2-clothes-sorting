@@ -23,7 +23,9 @@ NTU Robotics (`CSIE5047`) Team 2 codebase and field runbooks for the **Hiwonder 
 
 ---
 
-## Quick-Start Commands (`<ROBOT_IP>`, e.g. `10.217.210.240`)
+## Quick-Start Commands (`<ROBOT_IP>`, Hotspot `robot_413` / Pass `tensorflow_good`)
+
+> **Teammate step-by-step walkthrough (hotspot, finding IP, what every command does):** [docs/TEAMMATE-COMMAND-GUIDE.md](docs/TEAMMATE-COMMAND-GUIDE.md)
 
 ### 1. Boot Bring-Up & USB / LiDAR Check
 Stop `start_app_node`, disable USB autosuspend, and verify `/dev/lidar`, `/dev/rrc`, and `/dev/usb_cam`:
@@ -111,6 +113,7 @@ ssh -t jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; source ~/team2_ws/devel/setu
 
 ## Documentation (`docs/`)
 
+- [TEAMMATE-COMMAND-GUIDE.md](docs/TEAMMATE-COMMAND-GUIDE.md) — Hotspot (`robot_413`), IP lookup, and step-by-step commands with explanations for teammates.
 - [START-HERE.md](docs/START-HERE.md) — Hardware status, onboarding, and safe WASD rules.
 - [2026-12-02-auto-map-patrol-pick-runbook.md](docs/2026-12-02-auto-map-patrol-pick-runbook.md) — Continuous `auto` map -> patrol -> pick workflow, vision reject tags, and Dec 2 field runbook.
 - [monday-lab-test-plan-and-integrated-runbook.md](docs/monday-lab-test-plan-and-integrated-runbook.md) — Bring-up, Stages 1–5, and full CLI argument reference.

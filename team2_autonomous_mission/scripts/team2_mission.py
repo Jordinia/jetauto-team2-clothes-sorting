@@ -203,6 +203,62 @@ def _angle_diff(a, b):
     return math.atan2(math.sin(a - b), math.cos(a - b))
 
 
+def compute_base_scan_clearances(ranges, angle_min, angle_increment, range_min, lidar_tf, scan_min_m=0.12, scan_max_m=0.32):
+    """Project `LaserScan` into `base_footprint` via `lidar_tf`, returning front/back/all clearances and safest open angle."""
+    arr = np.asarray(ranges, dtype=np.float32)
+    if arr.size == 0:
+        return {"all_min_m": 0.0, "front_min_m": None, "back_min_m": 0.40, "best_open_angle": 0.0, "front_hits": 0, "valid_count": 0}
+    angles = float(angle_min) + np.arange(arr.size, dtype=np.float32) * float(angle_increment)
+    r_min = max(float(range_min), 0.05)
+    valid = np.isfinite(arr) & (arr > r_min) & (arr >= 0.12)
+    if not np.any(valid):
+        return {"all_min_m": 0.0, "front_min_m": None, "back_min_m": 0.40, "best_open_angle": 0.0, "front_hits": 0, "valid_count": 0}
+
+    lx, ly = (float(lidar_tf[0]), float(lidar_tf[1])) if lidar_tf is not None else (0.0, 0.0)
+    qx, qy, qz, qw = lidar_tf[3:] if lidar_tf is not None else (0.0, 0.0, 0.0, 1.0)
+    r00 = 1.0 - 2.0 * (qy * qy + qz * qz)
+    r01 = 2.0 * (qx * qy - qz * qw)
+    r10 = 2.0 * (qx * qy + qz * qw)
+    r11 = 1.0 - 2.0 * (qx * qx + qz * qz)
+    r_v = arr[valid]
+    rx_a = r_v * np.cos(angles[valid])
+    ry_a = r_v * np.sin(angles[valid])
+    px = lx + r00 * rx_a + r01 * ry_a
+    py = ly + r10 * rx_a + r11 * ry_a
+    base_ang = np.arctan2(py, px)
+    base_dist = np.hypot(px, py)
+
+    front_mask = (np.abs(base_ang) <= math.radians(40.0)) | ((px > 0.05) & (np.abs(py) <= 0.20))
+    front_d = base_dist[front_mask]
+    front_min_m = float(front_d.min()) if front_d.size else None
+    front_hits = int(((front_d >= scan_min_m) & (front_d <= scan_max_m)).sum())
+
+    back_mask = np.abs(base_ang) >= math.radians(115.0)
+    back_d = base_dist[back_mask]
+    back_min_m = float(back_d.min()) if back_d.size else 0.40
+
+    n_bins = 36
+    bin_w = (2.0 * math.pi) / n_bins
+    bin_idx = np.clip(((base_ang + math.pi) / bin_w).astype(np.int32), 0, n_bins - 1)
+    bins = np.zeros(n_bins, dtype=np.float32)
+    for b in range(n_bins):
+        m_b = bin_idx == b
+        if np.any(m_b):
+            bins[b] = min(float(base_dist[m_b].min()), 3.0)
+    ext = np.concatenate((bins[-1:], bins, bins[:1]))
+    smoothed = (ext[:-2] + ext[1:-1] + ext[2:]) / 3.0
+    best_bin = int(np.argmax(smoothed))
+    best_open_angle = -math.pi + (best_bin + 0.5) * bin_w
+    return {
+        "all_min_m": float(base_dist.min()),
+        "front_min_m": front_min_m,
+        "back_min_m": back_min_m,
+        "best_open_angle": float(best_open_angle),
+        "front_hits": front_hits,
+        "valid_count": int(r_v.size),
+    }
+
+
 def build_arena_mask(grid, resolution, start_rc, wall_margin=0.20):
     """Build boolean mask of free cells inside the arena reachable from `start_rc`, eroded from walls."""
     free = grid == 0
@@ -629,7 +685,8 @@ def _run_approach_and_pick(
 def _run_patrol_loop(
     args, gp, gmb, rospy, cv2, client, plan_srv, MoveBaseGoal, GoalStatus, PoseStamped, Image, Twist,
     grid, x0, y0, res, start_rc, joints_pub, cmd_pub, debug_pub, latest, latest_lock, state, scan_time,
-    tf_edges, tf_lock, wrist_floor_lab, orb_floor_lab, home_fallback=(0.0, 0.0, 0.0)
+    tf_edges, tf_lock, wrist_floor_lab, orb_floor_lab, home_fallback=(0.0, 0.0, 0.0),
+    latest_map=None, map_lock=None, latest_ts=None
 ):
     """Execute looping serpentine waypoint patrol with arena-gated garment interrupt and pickup."""
     from nav_msgs.msg import Path as NavPath
@@ -639,7 +696,13 @@ def _run_patrol_loop(
     arena_mask = build_arena_mask(grid, res, start_rc, args.arena_margin)
     home_mask = build_arena_mask(grid, res, start_rc, wall_margin=0.22)
     home_x, home_y, home_yaw = select_home_pose(home_mask, x0, y0, res, home_fallback)
-    arena_ctx = (arena_mask, x0, y0, res, tf_edges, tf_lock)
+    nav_ctx = {
+        "x0": x0, "y0": y0, "res": res,
+        "arena_mask": arena_mask,
+        "home_x": home_x, "home_y": home_y, "home_yaw": home_yaw,
+        "arena_ctx": (arena_mask, x0, y0, res, tf_edges, tf_lock),
+        "last_map_ref": None,
+    }
     print(
         "[PATROL-PICK] Generated %d patrol waypoints (loops=%s, home=(%.2f, %.2f, %.2f))"
         % (len(points), "inf" if args.loops == 0 else args.loops, home_x, home_y, home_yaw),
@@ -647,6 +710,43 @@ def _run_patrol_loop(
     )
 
     patrol_path_pub = rospy.Publisher("/team2_mission/patrol_path", NavPath, queue_size=1, latch=True)
+
+    def refresh_arena_from_live_map():
+        if latest_map is None or map_lock is None:
+            return
+        with map_lock:
+            m_live = latest_map[0]
+        if m_live is None or m_live is nav_ctx["last_map_ref"]:
+            return
+        try:
+            org = m_live.info.origin
+            r_live = m_live.info.resolution
+            if abs(org.orientation.z) > 1e-6 or abs(org.orientation.w - 1.0) > 1e-6:
+                return
+            lx0, ly0 = org.position.x, org.position.y
+            g_live = np.array(m_live.data).reshape(m_live.info.height, m_live.info.width)
+            with tf_lock:
+                tf_now = _resolve_tf_chain(tf_edges, "map", "base_footprint")
+            if tf_now is not None:
+                src = (math.floor((tf_now[1] - ly0) / r_live), math.floor((tf_now[0] - lx0) / r_live))
+            else:
+                src = start_rc
+            h_g, w_g = g_live.shape
+            if not (0 <= src[0] < h_g and 0 <= src[1] < w_g):
+                return
+            am = build_arena_mask(g_live, r_live, src, args.arena_margin)
+            if am is not None:
+                nav_ctx["x0"] = lx0
+                nav_ctx["y0"] = ly0
+                nav_ctx["res"] = r_live
+                nav_ctx["arena_mask"] = am
+                nav_ctx["arena_ctx"] = (am, lx0, ly0, r_live, tf_edges, tf_lock)
+                hm = build_arena_mask(g_live, r_live, src, wall_margin=0.22)
+                hx, hy, hyaw = select_home_pose(hm, lx0, ly0, r_live, home_fallback)
+                nav_ctx["home_x"], nav_ctx["home_y"], nav_ctx["home_yaw"] = hx, hy, hyaw
+                nav_ctx["last_map_ref"] = m_live
+        except Exception as exc:
+            print("[WARN] refresh_arena_from_live_map skipped: %s" % exc, flush=True)
 
     def publish_patrol_path():
         nav_path = NavPath()
@@ -664,11 +764,14 @@ def _run_patrol_loop(
         patrol_path_pub.publish(nav_path)
 
     publish_patrol_path()
+    refresh_arena_from_live_map()
 
     gate = TemporalGarmentGate()
     cooldown_until = [0.0]
     drop_exclusions = []
     drop_ctx = (drop_exclusions, args.drop_zone_radius)
+    last_vis_log = [0.0]
+    last_dep_warn = [0.0]
 
     def transit_tick(stage, note_text):
         _publish_passive_overlay(cv2, gp, debug_pub, Image, latest, latest_lock, "Orbbec [%s]" % stage, "wrist [%s]" % stage, note_text)
@@ -678,16 +781,26 @@ def _run_patrol_loop(
             if not args.no_pick:
                 transit_tick("cooldown", "cooldown")
             return False
+        now_m = time.monotonic()
         with latest_lock:
             orb_m = latest.get(gp.ORB_RGB)
             dep_m = latest.get(gp.ORB_DEPTH)
             wri_m = latest.get(gp.WRIST)
+            if latest_ts is not None:
+                orb_age = now_m - latest_ts.get(gp.ORB_RGB, now_m)
+                dep_age = now_m - latest_ts.get(gp.ORB_DEPTH, now_m)
+                wri_age = now_m - latest_ts.get(gp.WRIST, now_m)
+            else:
+                orb_age = dep_age = wri_age = 0.0
         if orb_m is None or dep_m is None or wri_m is None:
             return False
         orb = gp.ros_image_to_bgr(orb_m)
         wrist = gp.ros_image_to_bgr(wri_m)
-        depth = gp.ros_depth_to_m(dep_m)
-        if orb is None or wrist is None or depth is None:
+        depth = gp.ros_depth_to_m(dep_m) if dep_age <= 3.0 else None
+        if dep_age > 3.0 and (now_m - last_dep_warn[0]) > 5.0:
+            print("[WARN] Orbbec depth frame stale (%.1fs); falling back to RGB detection" % dep_age, flush=True)
+            last_dep_warn[0] = now_m
+        if orb is None or wrist is None or (dep_age <= 3.0 and depth is None):
             return False
 
         with tf_lock:
@@ -695,7 +808,7 @@ def _run_patrol_loop(
         g_o, orb_rej = gp.find_orbbec(orb, depth, floor_lab=orb_floor_lab, edge_margin=6, return_debug=True)
         if g_o is not None and g_o.get("ahead_m") is not None and tf_cur is not None:
             ryaw = tf_to_yaw(tf_cur)
-            if not is_in_arena(arena_mask, x0, y0, res, tf_cur[0], tf_cur[1], ryaw, g_o["ahead_m"], g_o["bearing"]):
+            if not is_in_arena(nav_ctx["arena_mask"], nav_ctx["x0"], nav_ctx["y0"], nav_ctx["res"], tf_cur[0], tf_cur[1], ryaw, g_o["ahead_m"], g_o["bearing"]):
                 orb_rej.append((g_o["box"], "out-map"))
                 g_o = None
             elif is_in_drop_zone(drop_exclusions, args.drop_zone_radius, tf_cur[0], tf_cur[1], ryaw, g_o["ahead_m"], g_o["bearing"]):
@@ -712,12 +825,25 @@ def _run_patrol_loop(
         if g_w is not None:
             cmd_pub.publish(Twist())
         triggered = gate.update(g_o, g_w)
+        if (now_m - last_vis_log[0]) >= 3.0:
+            rej_tags = [r for _, r in orb_rej[:3]]
+            print(
+                "[PATROL-VISION] orb=%d/%d wri=%d/%d g_o=%s g_w=%s rej=%s ages=(%.1f,%.1f,%.1f)s drop_zones=%d"
+                % (
+                    gate.orb_hits, gate.orb_hits_req, gate.wri_hits, gate.wri_hits_req,
+                    (g_o["color"] if g_o else None), (g_w["color"] if g_w else None),
+                    rej_tags, orb_age, dep_age, wri_age, len(drop_exclusions),
+                ),
+                flush=True,
+            )
+            last_vis_log[0] = now_m
         note = "patrol orb=%d/%d wri=%d/%d" % (gate.orb_hits, gate.orb_hits_req, gate.wri_hits, gate.wri_hits_req)
         _publish_overlay(cv2, debug_pub, Image, orb, wrist, g_o, g_w, (gp.draw, "Orbbec [patrol]", gp.draw_rejects), "wrist [patrol]", note, orb_rej=orb_rej)
         return triggered
 
     cycle = 0
     while not rospy.is_shutdown() and (args.loops == 0 or cycle < args.loops):
+        refresh_arena_from_live_map()
         reached = 0
         for (iy, ix), wyaw in zip(points, yaws):
             if rospy.is_shutdown():
@@ -767,7 +893,7 @@ def _run_patrol_loop(
                         time.sleep(0.02)
                     picked = _run_approach_and_pick(
                         args, gp, gmb, rospy, latest, latest_lock, joints_pub, cmd_pub, debug_pub, state,
-                        wrist_floor_lab, Image, Twist, orb_floor_lab=orb_floor_lab, arena_ctx=arena_ctx,
+                        wrist_floor_lab, Image, Twist, orb_floor_lab=orb_floor_lab, arena_ctx=nav_ctx["arena_ctx"],
                         search_timeout=args.pick_search_timeout, drop_zones=drop_ctx,
                         start_phase=("grab" if trig_src == "wrist" else "search"),
                     )
@@ -779,23 +905,24 @@ def _run_patrol_loop(
                             args.no_drop, args.continue_after_pick, args.stop_after_pick,
                         )
                         if do_return:
-                            print("[PATROL-PICK] Returning to home (%.2f, %.2f, %.2f) carrying garment..." % (home_x, home_y, home_yaw), flush=True)
+                            hx_t, hy_t, hyaw_t = nav_ctx["home_x"], nav_ctx["home_y"], nav_ctx["home_yaw"]
+                            print("[PATROL-PICK] Returning to home (%.2f, %.2f, %.2f) carrying garment..." % (hx_t, hy_t, hyaw_t), flush=True)
                             ok_home = _move_to_pose(
-                                client, MoveBaseGoal, GoalStatus, rospy, home_x, home_y, home_yaw,
+                                client, MoveBaseGoal, GoalStatus, rospy, hx_t, hy_t, hyaw_t,
                                 max(args.timeout, 45.0), scan_time,
-                                on_tick=lambda: transit_tick("return", "returning garment to (%.1f,%.1f)" % (home_x, home_y)),
+                                on_tick=lambda: transit_tick("return", "returning garment to (%.1f,%.1f)" % (hx_t, hy_t)),
                             )
                             tf_home = _lookup_tf_blocking(tf_edges, tf_lock, rospy, timeout_s=2.0)
-                            dist_home = math.hypot(tf_home[0] - home_x, tf_home[1] - home_y) if tf_home is not None else 999.0
+                            dist_home = math.hypot(tf_home[0] - hx_t, tf_home[1] - hy_t) if tf_home is not None else 999.0
                             if (not ok_home) and dist_home > 0.55 and not rospy.is_shutdown():
                                 print("[PATROL-PICK] Retrying return to home (dist=%.2fm)..." % dist_home, flush=True)
                                 ok_home = _move_to_pose(
-                                    client, MoveBaseGoal, GoalStatus, rospy, home_x, home_y, home_yaw,
+                                    client, MoveBaseGoal, GoalStatus, rospy, hx_t, hy_t, hyaw_t,
                                     30.0, scan_time,
                                     on_tick=lambda: transit_tick("return", "retrying return home"),
                                 )
                                 tf_home = _lookup_tf_blocking(tf_edges, tf_lock, rospy, timeout_s=2.0)
-                                dist_home = math.hypot(tf_home[0] - home_x, tf_home[1] - home_y) if tf_home is not None else 999.0
+                                dist_home = math.hypot(tf_home[0] - hx_t, tf_home[1] - hy_t) if tf_home is not None else 999.0
                             if do_drop:
                                 if ok_home or dist_home <= 0.55:
                                     transit_tick("drop", "dropping garment at home")
@@ -808,7 +935,7 @@ def _run_patrol_loop(
                                         hyaw = tf_to_yaw(tf_home)
                                         drop_exclusions.append((tf_home[0] + 0.35 * math.cos(hyaw), tf_home[1] + 0.35 * math.sin(hyaw)))
                                     else:
-                                        drop_exclusions.append((home_x + 0.35 * math.cos(home_yaw), home_y + 0.35 * math.sin(home_yaw)))
+                                        drop_exclusions.append((hx_t + 0.35 * math.cos(hyaw_t), hy_t + 0.35 * math.sin(hyaw_t)))
                                     # Guarded short reverse so the robot backs clear of the dropped garment before resuming patrol
                                     if state.get("back_min_m", 99.0) >= 0.30 and not args.no_drive_pick:
                                         rev_t0 = time.monotonic()
@@ -822,6 +949,8 @@ def _run_patrol_loop(
                                         for _ in range(5):
                                             cmd_pub.publish(Twist())
                                             time.sleep(0.02)
+                                    gp.send_arm_pose(joints_pub, gmb.J1_CENTER, gmb.POSE_OBSERVE_WRIST, gmb.GRIPPER_MIN, 1)
+                                    time.sleep(1.1)
                                     post_cooldown = 3.5
                                     print("[PATROL-PICK] Dropped garment; exclusions=%d. Resuming patrol (vision active in %.1fs)..." % (len(drop_exclusions), post_cooldown), flush=True)
                                 else:
@@ -833,6 +962,7 @@ def _run_patrol_loop(
                         print("[PATROL-PICK] Resetting observe pose and resuming patrol...", flush=True)
                         gp.send_arm_pose(joints_pub, gmb.J1_CENTER, gmb.POSE_OBSERVE_WRIST, gmb.GRIPPER_MIN, 2)
                         time.sleep(2.2)
+                    refresh_arena_from_live_map()
                     gate.reset()
                     cooldown_until[0] = time.monotonic() + post_cooldown
                     interrupted = True
@@ -930,6 +1060,14 @@ def self_check():
         assert "TebLocalPlannerROS:" in yaml_text and "footprint:" in yaml_text and "clearing_rotation_allowed: false" in yaml_text
     assert abs(_angle_diff(math.pi - 0.1, -math.pi + 0.1) + 0.2) < 1e-6
 
+    # Validate TF-rotated LiDAR clearances (180-deg mounted scanner)
+    rot180 = (0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    angs_test = -math.pi + np.arange(360, dtype=np.float32) * (2.0 * math.pi / 360.0)
+    rng_test = np.full(360, 1.5, dtype=np.float32)
+    rng_test[np.abs(angs_test) >= math.radians(150.0)] = 0.25
+    cl = compute_base_scan_clearances(rng_test, float(angs_test[0]), float(2.0 * math.pi / 360.0), 0.10, rot180)
+    assert cl["front_min_m"] is not None and cl["front_min_m"] < 0.30 and cl["back_min_m"] > 1.2, cl
+
     # Validate pure-Python TF chain composition + tf_to_yaw
     s45 = math.sin(math.pi / 4.0)
     c45 = math.cos(math.pi / 4.0)
@@ -1022,6 +1160,25 @@ def _calibrate_floor_labs(args, gp, latest, latest_lock):
     return wrist_floor_lab, orb_floor_lab
 
 
+def _update_orb_front_min(latest, latest_lock, gp, state):
+    """Estimate nearest forward obstacle from Orbbec center depth (cautious 0.25m in Astra blind zone)."""
+    if gp.ORB_DEPTH not in latest:
+        return state.get("orb_front_min_m", 0.30)
+    with latest_lock:
+        dep_m = latest.get(gp.ORB_DEPTH)
+    depth = None if dep_m is None else gp.ros_depth_to_m(dep_m)
+    if depth is None or depth.size == 0:
+        return state.get("orb_front_min_m", 0.30)
+    roi = depth[120:320, 180:460]
+    valid_d = roi[np.isfinite(roi) & (roi > 0.20) & (roi < 4.5)]
+    if valid_d.size >= 0.10 * roi.size:
+        orb_front = max(0.15, float(np.percentile(valid_d, 10)) - 0.18)
+    else:
+        orb_front = 0.25
+    state["orb_front_min_m"] = orb_front
+    return orb_front
+
+
 def _startup_pullout_and_scan(
     args, gp, rospy, cv2, cmd_pub, debug_pub, latest, latest_lock, state, scan_time, tf_edges, tf_lock, Image, Twist
 ):
@@ -1035,11 +1192,15 @@ def _startup_pullout_and_scan(
         if not args.no_pick:
             _publish_passive_overlay(cv2, gp, debug_pub, Image, latest, latest_lock, "Orbbec [%s]" % stage, "wrist [%s]" % stage, note)
 
+    tf_wait_end = time.monotonic() + 5.0
+    while not state.get("scan_tf_ready") and time.monotonic() < tf_wait_end and not rospy.is_shutdown():
+        time.sleep(0.05)
+    orb_front = _update_orb_front_min(latest, latest_lock, gp, state) if not args.no_pick else 99.0
+
     def drive_straight(dist_m, direction_sign, label):
         tf_start = _lookup_tf_blocking(tf_edges, tf_lock, rospy, timeout_s=2.0)
         sx, sy = (tf_start[0], tf_start[1]) if tf_start is not None else (0.0, 0.0)
         vx = 0.14 * direction_sign
-        guard_key = "front_min_m" if direction_sign > 0 else "back_min_m"
         max_t = dist_m / 0.14 + 2.0
         t0 = time.monotonic()
         last_vis = 0.0
@@ -1047,8 +1208,13 @@ def _startup_pullout_and_scan(
             while not rospy.is_shutdown():
                 if (time.monotonic() - scan_time[0]) > 2.0:
                     raise RuntimeError("LiDAR data stale during startup pull-out")
-                if state[guard_key] < 0.36:
-                    print("[AUTO] %s stopped early: %s obstacle at %.2fm (< 0.36m)" % (label, guard_key, state[guard_key]), flush=True)
+                if direction_sign > 0:
+                    cur_orb = _update_orb_front_min(latest, latest_lock, gp, state) if not args.no_pick else 99.0
+                    clear_dir = min(state["front_min_m"], cur_orb)
+                else:
+                    clear_dir = state["back_min_m"]
+                if clear_dir < 0.36:
+                    print("[AUTO] %s stopped early: clearance %.2fm (< 0.36m)" % (label, clear_dir), flush=True)
                     break
                 with tf_lock:
                     cur = _resolve_tf_chain(tf_edges, "map", "base_footprint")
@@ -1067,12 +1233,17 @@ def _startup_pullout_and_scan(
             stop_wheels()
         time.sleep(0.4)
 
+    eff_front = min(state["front_min_m"], orb_front)
     action, param = choose_pullout_action(
-        state["front_min_m"], state["back_min_m"], state["all_min_m"], state["best_open_angle"], args.pullout_dist
+        eff_front, state["back_min_m"], state["all_min_m"], state["best_open_angle"], args.pullout_dist
     )
     print(
-        "[AUTO] Pull-out plan: %s (front=%.2fm, back=%.2fm, all=%.2fm)"
-        % (action, state["front_min_m"], state["back_min_m"], state["all_min_m"]),
+        "[AUTO] LiDAR TF base_footprint->%s yaw=%.1f deg | front=%.2fm (orb=%.2fm) back=%.2fm all=%.2fm open=%.0f deg -> %s"
+        % (
+            state.get("scan_frame", "lidar_frame"), state.get("lidar_yaw_deg", 0.0),
+            state["front_min_m"], orb_front, state["back_min_m"], state["all_min_m"],
+            math.degrees(state["best_open_angle"]), action,
+        ),
         flush=True,
     )
     if action == "forward":
@@ -1293,8 +1464,14 @@ def main():
             raise RuntimeError("move_base unavailable")
 
         latest = {}
+        latest_ts = {}
         latest_lock = threading.Lock()
-        state = {"near": 0, "scan_blocked": False, "scan_ts": 0.0, "front_min_m": 99.0, "back_min_m": 99.0, "all_min_m": 99.0, "best_open_angle": 0.0}
+        state = {
+            "near": 0, "scan_blocked": False, "scan_ts": 0.0,
+            "front_min_m": 0.30, "back_min_m": 0.40, "all_min_m": 0.30,
+            "orb_front_min_m": 0.30, "best_open_angle": 0.0,
+            "scan_tf_ready": False, "scan_frame": "lidar_frame", "lidar_yaw_deg": 0.0,
+        }
         scan_time = [0.0]
 
         tf_edges = {}
@@ -1318,6 +1495,7 @@ def main():
             def _cb(m):
                 with latest_lock:
                     latest[topic] = m
+                    latest_ts[topic] = time.monotonic()
             rospy.Subscriber(topic, Image, _cb, queue_size=1, buff_size=2 ** 24)
 
         rospy.Subscriber("/tf", TFMessage, tf_cb, queue_size=50)
@@ -1332,24 +1510,24 @@ def main():
             arr = np.asarray(msg.ranges, dtype=np.float32)
             if arr.size == 0:
                 return
-            angles = msg.angle_min + np.arange(arr.size, dtype=np.float32) * msg.angle_increment
-            valid_mask = np.isfinite(arr) & (arr > msg.range_min) & (arr >= 0.12)
-            valid_all = arr[valid_mask]
-            state["all_min_m"] = float(valid_all.min()) if valid_all.size else 99.0
-            front = arr[np.abs(angles) <= math.radians(35)]
-            valid = front[np.isfinite(front) & (front > msg.range_min) & (front >= 0.12)]
-            state["front_min_m"] = float(valid.min()) if valid.size else 99.0
-            back = arr[np.abs(angles) >= math.radians(145)]
-            valid_back = back[np.isfinite(back) & (back > msg.range_min) & (back >= 0.12)]
-            state["back_min_m"] = float(valid_back.min()) if valid_back.size else 99.0
-            clean = np.where(valid_mask, np.minimum(arr, 3.0), 0.0)
-            win = max(3, int(round(math.radians(30.0) / max(abs(msg.angle_increment), 1e-4)))) | 1
-            if clean.size >= win:
-                pad = win // 2
-                padded = np.concatenate((clean[-pad:], clean, clean[:pad]))
-                smoothed = np.convolve(padded, np.ones(win, dtype=np.float32) / float(win), mode="valid")[:clean.size]
-                state["best_open_angle"] = float(angles[int(np.argmax(smoothed))])
-            state["scan_blocked"] = int(((valid >= gp.SCAN_MIN_M) & (valid <= gp.SCAN_MAX_M)).sum()) >= gp.SCAN_HITS
+            frame_id = (msg.header.frame_id or "lidar_frame").lstrip("/")
+            state["scan_frame"] = frame_id
+            with tf_lock:
+                tf_lidar = _resolve_tf_chain(tf_edges, "base_footprint", frame_id)
+            if tf_lidar is None:
+                state["scan_tf_ready"] = False
+                return
+            cl = compute_base_scan_clearances(
+                arr, msg.angle_min, msg.angle_increment, msg.range_min, tf_lidar,
+                scan_min_m=gp.SCAN_MIN_M, scan_max_m=gp.SCAN_MAX_M,
+            )
+            state["scan_tf_ready"] = True
+            state["lidar_yaw_deg"] = math.degrees(tf_to_yaw(tf_lidar))
+            state["all_min_m"] = cl["all_min_m"]
+            state["back_min_m"] = cl["back_min_m"]
+            state["best_open_angle"] = cl["best_open_angle"]
+            state["front_min_m"] = cl["front_min_m"] if cl["front_min_m"] is not None else state.get("orb_front_min_m", 0.30)
+            state["scan_blocked"] = cl["front_hits"] >= gp.SCAN_HITS
             state["scan_ts"] = time.time()
 
         rospy.Subscriber(gp.SCAN_TOPIC, LaserScan, scan_cb, queue_size=1)
@@ -1549,6 +1727,7 @@ def main():
                 args, gp, gmb, rospy, cv2, client, plan_srv, MoveBaseGoal, GoalStatus, PoseStamped, Image, Twist,
                 grid, x0, y0, res, start_rc, joints_pub, cmd_pub, debug_pub, latest, latest_lock, state, scan_time,
                 tf_edges, tf_lock, wrist_floor_lab, orb_floor_lab, home_fallback=home_fallback,
+                latest_map=latest_map, map_lock=map_lock, latest_ts=latest_ts,
             )
             return
 
@@ -1591,6 +1770,7 @@ def main():
             args, gp, gmb, rospy, cv2, client, plan_srv, MoveBaseGoal, GoalStatus, PoseStamped, Image, Twist,
             grid, x0, y0, res, start_rc, joints_pub, cmd_pub, debug_pub, latest, latest_lock, state, scan_time,
             tf_edges, tf_lock, wrist_floor_lab, orb_floor_lab,
+            latest_map=latest_map, map_lock=map_lock, latest_ts=latest_ts,
         )
 
     except KeyboardInterrupt:
