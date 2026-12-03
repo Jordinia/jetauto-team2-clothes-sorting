@@ -84,6 +84,11 @@ ORB_ROBOT_BOX = (290, 445, 410, 480)
 MAX_GARMENT_HEIGHT = 0.12
 MAX_SEARCH_AHEAD_M = 2.4
 WRIST_MIN_Y = 70
+GRASP_BRIDGE = 31       # px: closes zipper/seam gaps in the wrist mask so a garment stays one blob
+LIFT_FRACTION = 0.3     # grip-and-reverse arm pose: 30% of the way from the pick pose to the carry pose
+BACK_OFF_SPEED = 0.08   # m/s reverse after gripping
+WRIST_DEV = "/dev/usb_cam"
+WRIST_EXPOSURE = 90     # v4l2 exposure_absolute; 2026-12-03 room: floor L~103, white p95 L~232, no clipping. 0 = keep auto
 
 NEAR_MM = 680           # outside Orbbec Astra Pro Plus 600 mm minimum depth range
 NEAR_PIXELS = 400
@@ -160,6 +165,23 @@ def _describe(lab, cand):
     core = cv2.erode(np.uint8(m), np.ones((7, 7), np.uint8)) > 0
     l_med = float(np.median(lab[..., 0][core if core.any() else m]))
     return {"cx": cx, "cy": cy, "area": area, "box": (x, y, w, h), "L": l_med, "color": color, "edge": edge}
+
+
+def lock_wrist_exposure(value=WRIST_EXPOSURE):
+    """Fix wrist exposure so the frozen floor LAB stays valid; auto is restored at exit.
+
+    With auto exposure a white garment filling the view darkens the floor (L 148 -> 85 measured), so
+    shaded cloth stops looking 'light' and floor shadows start looking like 'dark' garments.
+    White balance stays auto: this camera's manual WB turns the whole image green.
+    """
+    if value <= 0:
+        return
+    import atexit
+    import subprocess
+    ctl = ["v4l2-ctl", "-d", WRIST_DEV, "-c"]
+    subprocess.call(ctl + ["exposure_auto=1,exposure_absolute=%d" % value])
+    atexit.register(subprocess.call, ctl + ["exposure_auto=3"])
+    time.sleep(1.0)
 
 
 def compute_floor_lab(bgr, mask):
@@ -287,8 +309,8 @@ def find_orbbec(bgr, depth_m=None, floor_lab=None, edge_margin=0, return_debug=F
     return (g, rejected) if return_debug else g
 
 
-def find_wrist(bgr, floor_lab=None, min_y=WRIST_MIN_Y):
-    """Detect garment in wrist RGB view, rejecting distant top-edge blobs."""
+def find_wrist(bgr, floor_lab=None, min_y=WRIST_MIN_Y, lock_color=None):
+    """Detect garment in wrist RGB view and return its thickest point; lock_color = colour already locked on."""
     h, w = bgr.shape[:2]
     if floor_lab is not None:
         floor_ref = floor_lab
@@ -300,19 +322,36 @@ def find_wrist(bgr, floor_lab=None, min_y=WRIST_MIN_Y):
         floor_ref = ring
 
     lab, cands = _candidates(bgr, floor_ref, np.ones((h, w), bool))
-    best = None
+    groups = {}
     for c in cands:
         x, y, bw, _, area = c[1]
-        _, cy = c[2]
         if area < 0.01 * h * w:
             continue
-        if y <= 5 or cy < min_y:
+        if lock_color is None:
+            # Searching: distant objects and glare-lit floor patches reach the top edge, so only lock on blobs below it.
+            if y <= 5 or c[2][1] < min_y or (y == 0 and (x == 0 or x + bw == w)):
+                continue
+        elif c[3] != lock_color:
+            # Locked on: follow that colour only (it may now fill the frame), so floor shadows cannot steal the target.
             continue
-        if y == 0 and (x == 0 or x + bw == w):
-            continue
-        if best is None or area > best[1][4]:
-            best = c
-    return None if best is None else _describe(lab, best)
+        groups.setdefault(c[3], []).append(c)
+    if not groups:
+        return None
+    # The colour with the most pixels is the garment; zipper/seam gaps are closed so one garment = one blob.
+    color, group = max(groups.items(), key=lambda kv: sum(c[1][4] for c in kv[1]))
+    m = np.uint8(np.logical_or.reduce([c[0] for c in group]))
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((GRASP_BRIDGE, GRASP_BRIDGE), np.uint8))
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(m)
+    k = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    m = labels == k
+    # Grasp the thickest point (body, not a sleeve). The frame border counts as an edge, so the target stays visible.
+    dist = cv2.distanceTransform(np.pad(np.uint8(m), 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+    ys, xs = np.nonzero(dist >= dist.max() - 1.0)  # thick parts give a ridge of maxima: take its middle point
+    i = int(np.argmin((xs - xs.mean()) ** 2 + (ys - ys.mean()) ** 2))
+    gx, gy = float(xs[i]), float(ys[i])
+    if gy < min_y:  # distant object hugging the top edge
+        return None
+    return _describe(lab, (m, tuple(int(v) for v in stats[k]), (gx, gy), color, max(c[4] for c in group)))
 
 
 def compute_wrist_approach_cmd(cx, cy, stop_x, stop_y, tol_x, tol_y):
@@ -423,6 +462,23 @@ def self_check():
     g_huge = find_wrist(huge_cloth, floor_lab=frozen_lab)
     assert g_huge is not None and g_huge["color"] == "dark", g_huge
 
+    # Jacket: body past the top/right edges split by a zipper, plus a loose sleeve -> grasp the body, not the sleeve
+    jacket = floor.copy()
+    cv2.rectangle(jacket, (300, 0), (640, 480), (235, 235, 235), -1)
+    cv2.line(jacket, (470, 0), (470, 480), (15, 15, 15), 8)
+    cv2.rectangle(jacket, (60, 150), (250, 230), (235, 235, 235), -1)
+    g_j = find_wrist(jacket, floor_lab=frozen_lab, lock_color="light")
+    assert g_j and g_j["color"] == "light" and g_j["cx"] > 380 and g_j["cy"] > 150, g_j
+
+    # Glare-lit glossy floor: its darker far part reaches the top edge -> never locked while searching
+    dark_floor = floor.copy()
+    cv2.rectangle(dark_floor, (0, 0), (640, 260), (20, 25, 35), -1)
+    assert find_wrist(dark_floor, floor_lab=frozen_lab) is None, find_wrist(dark_floor, floor_lab=frozen_lab)
+    # ...and once locked on a light towel, a dark floor patch bigger than the towel cannot steal the target
+    cv2.rectangle(dark_floor, (380, 300), (520, 400), (235, 235, 235), -1)
+    g_t = find_wrist(dark_floor, floor_lab=frozen_lab, lock_color="light")
+    assert g_t and g_t["color"] == "light" and abs(g_t["cx"] - 450) < 5, g_t
+
     # Approach command signs, stiction floor, heading-first gate, and settle window
     vx, wz, settled = compute_wrist_approach_cmd(333, 310, 333, 310, 28, 24)
     assert not settled is False and vx == 0.0 and wz == 0.0
@@ -440,6 +496,10 @@ def self_check():
     assert resolve_carry_j1(sort_color="light") == J1_RIGHT
     assert resolve_carry_j1(sort_color="dark") == J1_LEFT
     assert resolve_carry_j1(keep_center=True) is None
+
+    # Grip-and-reverse pose sits between the floor pick pose and the carry pose on every joint
+    mid = back_off_lift_pose(PICK_POSES["far"], CARRY_POSES["high"])
+    assert all(min(PICK_POSES["far"][j], CARRY_POSES["high"][j]) <= mid[j] <= max(PICK_POSES["far"][j], CARRY_POSES["high"][j]) for j in mid), mid
 
     print("self-check ok")
 
@@ -513,8 +573,18 @@ def resolve_carry_j1(sort_color=None, keep_center=False):
     return J1_RIGHT
 
 
-def execute_grab_sequence(rospy, joints_pub, pick_pose, carry_pose, grip_pulse, dur_s, sort_color=None, keep_center=False):
-    """Execute floor-skimming grab, high lift, and base rotation to clear Orbbec view."""
+def back_off_lift_pose(pick_pose, carry_pose):
+    """A point LIFT_FRACTION along the pick->carry pulse path, which the normal lift passes through anyway."""
+    return {j: int(round(pick_pose[j] + LIFT_FRACTION * (carry_pose[j] - pick_pose[j]))) for j in pick_pose}
+
+
+def execute_grab_sequence(rospy, joints_pub, pick_pose, carry_pose, grip_pulse, dur_s, sort_color=None, keep_center=False,
+                          cmd_pub=None, back_m=0.0):
+    """Execute floor-skimming grab, high lift, and base rotation to clear Orbbec view.
+
+    With cmd_pub and back_m > 0 the robot reverses after the grip closes: the arm only reaches ~20 cm past the
+    bumper, so grabbing the middle of a big garment leaves the front wheels on it.
+    """
     print("[GRAB] Stage 1/4: Lowering to floor pickup pose (grip=%d open)..." % GRIPPER_MIN, flush=True)
     send_arm_pose(joints_pub, J1_CENTER, pick_pose, GRIPPER_MIN, dur_s)
     rospy.sleep(dur_s + 0.4)
@@ -526,6 +596,25 @@ def execute_grab_sequence(rospy, joints_pub, pick_pose, carry_pose, grip_pulse, 
     rospy.sleep(1.4)
     if rospy.is_shutdown():
         return False
+
+    if cmd_pub is not None and back_m > 0:
+        from geometry_msgs.msg import Twist
+
+        print("[GRAB] Stage 2b: Lifting slightly, then reversing %.2f m so the wheels roll off the garment..." % back_m, flush=True)
+        send_arm_pose(joints_pub, J1_CENTER, back_off_lift_pose(pick_pose, carry_pose), grip_pulse, 1)
+        rospy.sleep(1.3)
+        # ponytail: open-loop timing; wheels may slip on cloth, switch to /odom distance if it reverses short
+        back = Twist()
+        back.linear.x = -BACK_OFF_SPEED
+        end = time.time() + back_m / BACK_OFF_SPEED
+        while time.time() < end and not rospy.is_shutdown():
+            cmd_pub.publish(back)
+            rospy.sleep(0.1)
+        for _ in range(5):
+            cmd_pub.publish(Twist())
+            rospy.sleep(0.03)
+        if rospy.is_shutdown():
+            return False
 
     print("[GRAB] Stage 3/4: Lifting to carry pose...", flush=True)
     send_arm_pose(joints_pub, J1_CENTER, carry_pose, grip_pulse, dur_s)
@@ -594,6 +683,8 @@ def parse_args():
     p.add_argument("--observe-wrist", type=int, default=POSE_OBSERVE[4], help="Wrist J4 observe pulse (default: 215)")
     p.add_argument("--duration", type=int, default=2, help="Arm move duration in integer seconds >= 1 (default: 2)")
     p.add_argument("--no-floor-cal", action="store_true", help="Disable startup frozen wrist floor calibration")
+    p.add_argument("--back-off", type=float, default=0.30, help="Reverse this many m after the grip closes, before the full lift, 0 = off (default: 0.30)")
+    p.add_argument("--wrist-exposure", type=int, default=WRIST_EXPOSURE, help="Fixed wrist exposure_absolute during the run, 0 = auto (default: %d)" % WRIST_EXPOSURE)
     p.add_argument("--sort", action="store_true", help="Rotate base RIGHT (150) for light or LEFT (850) for dark instead of always RIGHT (150)")
     p.add_argument("--keep-center", action="store_true", help="Keep base centered at J1=500 after lift instead of rotating RIGHT (150)")
     return p.parse_args()
@@ -701,6 +792,7 @@ def main():
     )
     send_arm_pose(joints_pub, J1_CENTER, observe_pose, GRIPPER_MIN, dur_s)
     time.sleep(dur_s + 0.5)
+    lock_wrist_exposure(args.wrist_exposure)
 
     wrist_floor_lab = None
     orb_floor_lab = None
@@ -755,7 +847,9 @@ def main():
             near_roi = depth[60:320, 160:480]
             state["near"] = int(((near_roi > 0.2) & (near_roi < NEAR_MM / 1000.0)).sum())
 
-            g_w = find_wrist(wrist, floor_lab=wrist_floor_lab, min_y=args.wrist_min_y)
+            g_w = find_wrist(
+                wrist, floor_lab=wrist_floor_lab, min_y=args.wrist_min_y, lock_color=last_color if phase == "grab" else None
+            )
             if g_w is not None:
                 last_color = g_w["color"]
             wrist_hits = wrist_hits + 1 if g_w else 0
@@ -835,6 +929,8 @@ def main():
                                 dur_s,
                                 sort_color=sort_color,
                                 keep_center=args.keep_center,
+                                cmd_pub=cmd_pub,
+                                back_m=args.back_off,
                             )
                             if ok:
                                 print("GRAB FINISHED (%s garment)" % (last_color or "unknown"), flush=True)

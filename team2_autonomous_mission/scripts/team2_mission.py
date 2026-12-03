@@ -1132,6 +1132,7 @@ def _calibrate_floor_labs(args, gp, latest, latest_lock):
     """Sample 8 frames from both cameras and return median `(wrist_floor_lab, orb_floor_lab)`."""
     if args.no_pick:
         return None, None
+    gp.lock_wrist_exposure()  # auto exposure would invalidate the frozen wrist floor LAB below
     samples = []
     orb_samples = []
     cal_mask = None
