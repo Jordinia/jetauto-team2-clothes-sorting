@@ -338,6 +338,35 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
         self.assertAlmostEqual(cl_b["back_min_m"], 0.40)
         self.assertTrue(math.radians(50.0) <= cl_b["best_open_angle"] <= math.radians(110.0), cl_b)
 
+    def test_safe_backoff_map_clamp_and_new_cli_flags(self):
+        grid = np.zeros((40, 40), dtype=np.int8)
+        grid[1, :] = 100
+        grid[:, 1] = 100
+        grid[38, :] = 100
+        grid[:, 38] = 100
+        mask = tm.build_arena_mask(grid, 0.05, (20, 20), wall_margin=0.10)
+        self.assertIsNotNone(mask)
+
+        self.assertEqual(tm.safe_backoff_distance(mask, 0.0, 0.0, 0.05, 1.00, 1.00, 0.0, 0.30), 0.30)
+        self.assertEqual(tm.safe_backoff_distance(mask, 0.0, 0.0, 0.05, 0.34, 1.00, 0.0, 0.30), 0.0)
+        self.assertEqual(tm.safe_backoff_distance(mask, 0.0, 0.0, 0.05, 0.51, 1.00, 0.0, 0.30), 0.15)
+        self.assertEqual(tm.safe_backoff_distance(mask, 0.0, 0.0, 0.05, 1.00, 1.62, -math.pi / 2.0, 0.30), 0.0)
+        self.assertEqual(tm.safe_backoff_distance(mask, 0.0, 0.0, 0.05, 1.00, 1.00, 0.0, 0.0), 0.0)
+
+        old_argv = sys.argv[:]
+        try:
+            sys.argv = ["team2_mission.py", "auto", "arena_dec4"]
+            parsed = tm.parse_args()
+            self.assertAlmostEqual(parsed.back_off, 0.30)
+            self.assertEqual(parsed.wrist_exposure, 90)
+
+            sys.argv = ["team2_mission.py", "auto", "arena_dec4", "--back-off", "0", "--wrist-exposure", "0"]
+            parsed_off = tm.parse_args()
+            self.assertAlmostEqual(parsed_off.back_off, 0.0)
+            self.assertEqual(parsed_off.wrist_exposure, 0)
+        finally:
+            sys.argv = old_argv
+
     def test_tf_math_and_launch_files(self):
         tm.self_check()
         gp.self_check()

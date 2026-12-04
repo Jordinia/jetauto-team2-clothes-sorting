@@ -294,6 +294,44 @@ def is_in_arena(arena_mask, origin_x, origin_y, resolution, robot_x, robot_y, ro
     return bool(arena_mask[iy, ix])
 
 
+def safe_backoff_distance(
+    arena_mask, origin_x, origin_y, resolution, robot_x, robot_y, robot_yaw,
+    requested_m, rear_chassis_m=0.20, half_width_m=0.12, step_m=0.05,
+):
+    """Return max safe reverse distance [0..requested_m] keeping rear bumper corners inside `arena_mask`."""
+    req = float(requested_m)
+    if req <= 0.0:
+        return 0.0
+    if arena_mask is None:
+        return req
+    h, w = arena_mask.shape
+    c = math.cos(robot_yaw)
+    s = math.sin(robot_yaw)
+    steps = []
+    d = step_m
+    while d < req - 1e-6:
+        steps.append(d)
+        d += step_m
+    steps.append(req)
+    safe_d = 0.0
+    for dist in steps:
+        back = dist + rear_chassis_m
+        ok = True
+        for lat in (-half_width_m, 0.0, half_width_m):
+            wx = robot_x - back * c - lat * s
+            wy = robot_y - back * s + lat * c
+            ix = int(math.floor((wx - origin_x) / resolution))
+            iy = int(math.floor((wy - origin_y) / resolution))
+            if not (0 <= iy < h and 0 <= ix < w) or not bool(arena_mask[iy, ix]):
+                ok = False
+                break
+        if ok:
+            safe_d = dist
+        else:
+            break
+    return round(safe_d, 3)
+
+
 def is_in_drop_zone(drop_zones, radius_m, robot_x, robot_y, robot_yaw, ahead_m, bearing):
     """Return True if projected `(ahead_m, bearing)` falls within `radius_m` of any dropped garment point."""
     if not drop_zones or ahead_m is None or ahead_m <= 0.0 or radius_m <= 0.0:
@@ -574,7 +612,10 @@ def _run_approach_and_pick(
 
         near_roi = depth[60:320, 160:480]
         state["near"] = int(((near_roi > 0.2) & (near_roi < gp.NEAR_MM / 1000.0)).sum())
-        g_w = gp.find_wrist(wrist, floor_lab=wrist_floor_lab, min_y=gp.WRIST_MIN_Y)
+        g_w = gp.find_wrist(
+            wrist, floor_lab=wrist_floor_lab, min_y=gp.WRIST_MIN_Y,
+            lock_color=(last_color if phase == "grab" else None),
+        )
         if g_w is not None:
             last_color = g_w["color"]
         wrist_hits = wrist_hits + 1 if g_w is not None else 0
@@ -654,7 +695,25 @@ def _run_approach_and_pick(
                         stop_wheels()
                         if args.pick_mode == "macro-t":
                             return gmb.macro_take_and_carry_right(rospy, joints_pub, grip_pulse, 2)
-                        return gp.execute_grab_sequence(rospy, joints_pub, pick_pose, carry_pose, grip_pulse, 2)
+                        back_m = float(args.back_off)
+                        if back_m > 0.0:
+                            if arena_ctx is not None:
+                                a_mask, ox, oy, a_res, tf_edges, tf_lock = arena_ctx
+                                with tf_lock:
+                                    tf_cur = _resolve_tf_chain(tf_edges, "map", "base_footprint")
+                                if tf_cur is not None:
+                                    back_m = safe_backoff_distance(
+                                        a_mask, ox, oy, a_res, tf_cur[0], tf_cur[1], tf_to_yaw(tf_cur), back_m
+                                    )
+                                else:
+                                    back_m = min(back_m, max(0.0, float(state.get("back_min_m", 0.40)) - 0.25))
+                            else:
+                                back_m = min(back_m, max(0.0, float(state.get("back_min_m", 0.40)) - 0.25))
+                            print("[PICK:grab] Post-grip back-off=%.2fm (requested=%.2fm)" % (back_m, args.back_off), flush=True)
+                        return gp.execute_grab_sequence(
+                            rospy, joints_pub, pick_pose, carry_pose, grip_pulse, 2,
+                            cmd_pub=cmd_pub, back_m=back_m,
+                        )
                     if args.no_drive_pick and settle_hits >= gp.SETTLE_HITS:
                         print("[NO-DRIVE-PICK] Settled cleanly inside stop box.", flush=True)
                         return False
@@ -1029,6 +1088,8 @@ def self_check():
     assert arena is not None and arena[4, 4] and not arena[18, 20]
     assert is_in_arena(arena, 0.0, 0.0, 0.05, 0.25, 0.25, 0.0, 0.20, 0.0)
     assert not is_in_arena(arena, 0.0, 0.0, 0.05, 0.25, 0.25, 0.0, 5.0, 0.0)
+    assert safe_backoff_distance(arena, 0.0, 0.0, 0.05, 0.65, 0.50, 0.0, 0.30) == 0.30
+    assert safe_backoff_distance(arena, 0.0, 0.0, 0.05, 0.15, 0.50, 0.0, 0.30) == 0.0
     assert select_home_pose(arena, -0.95, -0.95, 0.05, (0.4, 0.4, 0.0)) == (0.4, 0.4, 0.0)
     assert select_home_pose(arena, -0.20, -0.20, 0.05, (0.4, 0.4, 0.0)) == (0.0, 0.0, 0.0)
     wy = waypoint_yaws([(4, 4), (4, 11), (11, 11), (11, 4)], 0.0, 0.0, 0.05)
@@ -1124,6 +1185,8 @@ def parse_args():
     p.add_argument("--grip", type=int, default=700, help="Gripper close pulse [200..700] (default: 700)")
     p.add_argument("--tol-x", type=int, default=28, help="Wrist stop x tolerance px (default: 28)")
     p.add_argument("--tol-y", type=int, default=24, help="Wrist stop y tolerance px (default: 24)")
+    p.add_argument("--back-off", type=float, default=0.30, help="Reverse m after grip closes before full lift, clamped by map clearance; 0 = off (default: 0.30)")
+    p.add_argument("--wrist-exposure", type=int, default=90, help="Fixed v4l2 wrist exposure_absolute during mission; 0 = keep auto (default: 90)")
     p.add_argument("--continue-after-pick", action="store_true", help="Resume remaining patrol waypoints after grab (default on in auto)")
     return p.parse_args()
 
@@ -1132,7 +1195,7 @@ def _calibrate_floor_labs(args, gp, latest, latest_lock):
     """Sample 8 frames from both cameras and return median `(wrist_floor_lab, orb_floor_lab)`."""
     if args.no_pick:
         return None, None
-    gp.lock_wrist_exposure()  # auto exposure would invalidate the frozen wrist floor LAB below
+    gp.lock_wrist_exposure(args.wrist_exposure)  # auto exposure would invalidate the frozen wrist floor LAB below
     samples = []
     orb_samples = []
     cal_mask = None
@@ -1355,6 +1418,8 @@ def main():
         or args.arena_margin < 0
         or args.drop_zone_radius <= 0
         or args.pick_search_timeout <= 0
+        or args.back_off < 0
+        or args.wrist_exposure < 0
     ):
         raise SystemExit("Invalid numeric settings")
 
