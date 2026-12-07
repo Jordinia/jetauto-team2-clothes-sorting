@@ -35,8 +35,20 @@ from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import LaserScan
+from std_msgs.msg import String as RosString
 from tf2_msgs.msg import TFMessage
 from visualization_msgs.msg import Marker, MarkerArray
+
+
+def load_robot_description_urdf(urdf_path):
+    """Read `urdf_path` and rewrite `package://jetauto_description/` to `file://...` for ROS 2 RViz2."""
+    import pathlib
+
+    p = pathlib.Path(urdf_path)
+    if not p.is_file():
+        return None
+    base_uri = p.resolve().parent.as_uri().rstrip("/") + "/"
+    return p.read_text(encoding="utf-8").replace("package://jetauto_description/", base_uri)
 
 
 def to_ros2_time(stamp_dict):
@@ -420,10 +432,18 @@ class RosbridgeToRos2SlamBridge(Node):
         self.pub_patrol_path = self.create_publisher(Path, "/team2_mission/patrol_path", transient_qos)
         self.pub_global_plan = self.create_publisher(Path, "/move_base/GlobalPlanner/plan", reliable_scan_qos)
         self.pub_baskets = self.create_publisher(MarkerArray, "/team2_mission/baskets", transient_qos)
+        self.pub_robot_desc = self.create_publisher(RosString, "/robot_description", transient_qos)
+
+        self.robot_desc_xml = load_robot_description_urdf(getattr(args, "urdf", ""))
+        self.publish_robot_description()
 
         self.static_tf_cache = {}
         self.counts = {"map": 0, "scan": 0, "tf": 0, "tf_static": 0, "odom": 0, "path": 0, "baskets": 0}
         self.last_map_dims = (0, 0)
+
+    def publish_robot_description(self):
+        if self.robot_desc_xml:
+            self.pub_robot_desc.publish(RosString(data=self.robot_desc_xml))
 
     def handle_rosbridge_payload(self, payload_text):
         pkt = json.loads(payload_text)
@@ -478,7 +498,7 @@ def subscribe_topics(ws, args):
         {"op": "subscribe", "id": "sub_scan", "topic": args.scan_topic, "type": "sensor_msgs/LaserScan",
          "throttle_rate": args.scan_throttle_ms, "queue_length": 1},
         {"op": "subscribe", "id": "sub_tf", "topic": "/tf", "type": "tf2_msgs/TFMessage",
-         "throttle_rate": args.tf_throttle_ms, "queue_length": 1},
+         "throttle_rate": args.tf_throttle_ms, "queue_length": 20},
         {"op": "subscribe", "id": "sub_tf_static", "topic": "/tf_static", "type": "tf2_msgs/TFMessage",
          "throttle_rate": 0, "queue_length": 10},
         {"op": "subscribe", "id": "sub_odom", "topic": args.odom_topic, "type": "nav_msgs/Odometry",
@@ -501,13 +521,17 @@ def main():
     ap.add_argument("--map-topic", default="/map", help="ROS 1 OccupancyGrid topic (default: /map)")
     ap.add_argument("--scan-topic", default="/scan", help="ROS 1 LaserScan topic (default: /scan)")
     ap.add_argument("--odom-topic", default="/odom", help="ROS 1 Odometry topic (default: /odom)")
+    default_urdf = os.path.join(os.path.dirname(os.path.abspath(__file__)), "jetauto_description", "jetauto_pro.urdf")
     ap.add_argument("--map-throttle-ms", type=int, default=500, help="Min ms between /map frames (default: 500)")
     ap.add_argument("--scan-throttle-ms", type=int, default=100, help="Min ms between /scan frames (default: 100)")
-    ap.add_argument("--tf-throttle-ms", type=int, default=40, help="Min ms between /tf frames (default: 40)")
+    ap.add_argument("--tf-throttle-ms", type=int, default=0, help="Min ms between /tf frames; 0 preserves arm joint updates (default: 0)")
+    ap.add_argument("--urdf", default=default_urdf, help="Path to local jetauto_pro.urdf for /robot_description (RobotModel)")
     args = ap.parse_args()
 
     rclpy.init()
     node = RosbridgeToRos2SlamBridge(args)
+    if node.robot_desc_xml:
+        print(f"[URDF] Published /robot_description ({len(node.robot_desc_xml)} bytes) from {args.urdf}")
     stop_event = threading.Event()
 
     def handle_sig(_sig, _frame):
@@ -526,6 +550,7 @@ def main():
         try:
             ws.connect()
             subscribe_topics(ws, args)
+            node.publish_robot_description()
             print(f"[CONNECTED] Subscribed to {args.map_topic}, {args.scan_topic}, /tf, /tf_static, {args.odom_topic}")
             while not stop_event.is_set() and rclpy.ok():
                 msg = ws.recv_message()
