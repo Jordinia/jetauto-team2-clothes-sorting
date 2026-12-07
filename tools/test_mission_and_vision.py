@@ -367,6 +367,121 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
         finally:
             sys.argv = old_argv
 
+    def test_aruco_detection_depth_and_pnp_fusion(self):
+        self.assertTrue(hasattr(cv2, "aruco"), "WSL2 OpenCV should expose cv2.aruco")
+        adict, _, _ = gp._get_aruco_detector()
+
+        def draw_mk(canvas, mid, x0, y0, size_px=80):
+            if hasattr(cv2.aruco, "generateImageMarker"):
+                mk = cv2.aruco.generateImageMarker(adict, mid, size_px)
+            else:
+                mk = cv2.aruco.drawMarker(adict, mid, size_px)
+            canvas[y0 : y0 + size_px, x0 : x0 + size_px] = cv2.cvtColor(mk, cv2.COLOR_GRAY2BGR)
+
+        scene = np.full((480, 640, 3), (200, 200, 200), dtype=np.uint8)
+        draw_mk(scene, 0, 120, 140, 80)   # Light basket ID 0
+        draw_mk(scene, 1, 430, 150, 80)   # Dark basket ID 1
+        draw_mk(scene, 7, 280, 50, 60)    # Non-basket ID 7 (must be ignored)
+
+        depth = np.zeros((480, 640), dtype=np.float32)
+        depth[140:220, 120:200] = 1.15    # Valid Orbbec depth >= 0.68 m for ID 0
+        # Leave ID 1 depth at 0.0 so solvePnP fallback drives range
+
+        dets = gp.detect_aruco_markers(scene, depth_m=depth, marker_size_m=0.10, target_ids=(0, 1))
+        by_id = dict((d["id"], d) for d in dets)
+        self.assertEqual(set(by_id.keys()), {0, 1})
+        self.assertEqual(by_id[0]["color"], "light")
+        self.assertEqual(by_id[1]["color"], "dark")
+        self.assertAlmostEqual(by_id[0]["dist_z"], 1.15, places=2)
+        self.assertEqual(by_id[0]["range_src"], "depth+pnp")
+        self.assertIsNone(by_id[1]["depth_z"])
+        self.assertIsNotNone(by_id[1]["pnp_z"])
+        self.assertEqual(by_id[1]["range_src"], "pnp")
+        vis = gp.draw_aruco_markers(scene.copy(), dets)
+        self.assertEqual(vis.shape, scene.shape)
+
+    def test_color_carry_side_and_basket_approach_cmd(self):
+        self.assertEqual(gp.resolve_carry_j1(sort_color="light"), gp.J1_LEFT)
+        self.assertEqual(gp.resolve_carry_j1(sort_color="dark"), gp.J1_RIGHT)
+        self.assertEqual(gp.resolve_carry_j1(sort_color=None), gp.J1_RIGHT)
+        self.assertIsNone(gp.resolve_carry_j1(sort_color="light", keep_center=True))
+
+        self.assertEqual(gp.compute_basket_approach_cmd(320.0, 0.75), (0.0, 0.0, True))
+        # Large lateral offset (>75 px): turn in place with vx=0 before moving forward
+        vx_turn, wz_turn, set_turn = gp.compute_basket_approach_cmd(200.0, 1.30)
+        self.assertFalse(set_turn)
+        self.assertEqual(vx_turn, 0.0)
+        self.assertGreaterEqual(wz_turn, 0.18)
+        # Mild lateral offset + far: forward + turn simultaneously
+        vx_go, wz_go, set_go = gp.compute_basket_approach_cmd(280.0, 1.10)
+        self.assertFalse(set_go)
+        self.assertGreaterEqual(vx_go, 0.06)
+        self.assertGreaterEqual(wz_go, 0.18)
+
+    def test_basket_registry_tracking_move_and_staging(self):
+        reg = tm.BasketRegistry(confirm_hits=3, max_jump_m=0.45)
+        det0 = [{"id": 0, "color": "light", "x_base": 1.20, "y_base": 0.0}]
+        for i in range(2):
+            chg, evs = reg.update_from_detections(det0, 0.0, 0.0, 0.0, now_ts=10.0 + i)
+            self.assertFalse(chg)
+            self.assertEqual(evs, [])
+        chg, evs = reg.update_from_detections(det0, 0.0, 0.0, 0.0, now_ts=12.0)
+        self.assertTrue(chg)
+        self.assertEqual(len(evs), 1)
+        b0 = reg.get(0)
+        self.assertIsNotNone(b0)
+        self.assertAlmostEqual(b0["x"], 1.20, places=2)
+        self.assertTrue(reg.is_near_basket(1.10, 0.10, radius_m=0.45))
+        self.assertFalse(reg.is_near_basket(0.20, 0.20, radius_m=0.45))
+
+        # Staging pose inside walled arena (wall at y=0, basket at y=0.50 viewed from (0, 0.50))
+        det0_mid = [{"id": 0, "color": "light", "x_base": 1.20, "y_base": 0.0}]
+        reg_mid = tm.BasketRegistry(confirm_hits=1, max_jump_m=0.45)
+        reg_mid.update_from_detections(det0_mid, 0.0, 0.50, 0.0, now_ts=12.0)
+        grid = np.zeros((50, 50), dtype=np.int8)
+        grid[0, :] = 100
+        grid[:, 0] = 100
+        grid[49, :] = 100
+        grid[:, 49] = 100
+        mask = tm.build_arena_mask(grid, 0.05, (10, 10), wall_margin=0.10)
+        stg = reg_mid.compute_staging_pose(0, mask, 0.0, 0.0, 0.05, 0.10, 0.50, staging_dist=0.80)
+        self.assertIsNotNone(stg)
+        self.assertAlmostEqual(stg[0], 0.40, places=2)
+        self.assertAlmostEqual(stg[1], 0.50, places=2)
+        self.assertAlmostEqual(stg[2], 0.0, places=2)
+
+        # Near bottom wall (y=0.0), staging rotates +15 deg inward into mask while facing basket
+        stg_wall = reg.compute_staging_pose(0, mask, 0.0, 0.0, 0.05, 0.10, 0.10, staging_dist=0.80)
+        self.assertIsNotNone(stg_wall)
+        self.assertGreater(stg_wall[1], 0.15)
+        self.assertLess(stg_wall[2], 0.0)
+
+        # Basket moved > max_jump_m replaces old pose cleanly after 3 consistent observations
+        det0_moved = [{"id": 0, "color": "light", "x_base": 1.00, "y_base": 0.80}]
+        for _ in range(2):
+            chg_m, evs_m = reg.update_from_detections(det0_moved, 0.50, 0.50, 0.0, now_ts=20.0)
+            self.assertFalse(chg_m)
+        chg_m, evs_m = reg.update_from_detections(det0_moved, 0.50, 0.50, 0.0, now_ts=21.0)
+        self.assertTrue(chg_m)
+        self.assertIn("moved", evs_m[0])
+        self.assertAlmostEqual(reg.get(0)["x"], 1.50, places=2)
+        self.assertAlmostEqual(reg.get(0)["y"], 1.30, places=2)
+
+        self.assertTrue(reg.invalidate(0))
+        self.assertIsNone(reg.get(0))
+
+        old_argv = sys.argv[:]
+        try:
+            sys.argv = ["team2_mission.py", "auto", "arena_dec8"]
+            parsed = tm.parse_args()
+            self.assertEqual(parsed.delivery_mode, "basket")
+            self.assertAlmostEqual(parsed.marker_size, 0.10)
+            self.assertAlmostEqual(parsed.basket_stop_dist, 0.75)
+            self.assertAlmostEqual(parsed.basket_front_stop, 0.22)
+            self.assertAlmostEqual(parsed.basket_exclude_radius, 0.45)
+        finally:
+            sys.argv = old_argv
+
     def test_tf_math_and_launch_files(self):
         tm.self_check()
         gp.self_check()

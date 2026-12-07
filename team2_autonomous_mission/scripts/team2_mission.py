@@ -448,6 +448,126 @@ class TemporalGarmentGate:
         return False
 
 
+class BasketRegistry(object):
+    """Track map-frame locations of Light (ID 0) and Dark (ID 1) baskets across static and moved states."""
+
+    def __init__(self, confirm_hits=3, max_jump_m=0.45):
+        self.confirm_hits = int(confirm_hits)
+        self.max_jump_m = float(max_jump_m)
+        self.baskets = {}
+        self._pending = {}
+
+    def update_from_detections(self, markers, robot_x, robot_y, robot_yaw, now_ts=None):
+        """Project detected markers into `map` frame, confirm consistent sightings, and handle moved baskets."""
+        if not markers:
+            return False, []
+        ts = time.time() if now_ts is None else float(now_ts)
+        c = math.cos(robot_yaw)
+        s = math.sin(robot_yaw)
+        changed = False
+        events = []
+
+        for m in markers:
+            mid = int(m["id"])
+            xb = m.get("x_base")
+            yb = m.get("y_base")
+            if xb is None or yb is None or not (math.isfinite(xb) and math.isfinite(yb)):
+                continue
+            wx = float(robot_x) + float(xb) * c - float(yb) * s
+            wy = float(robot_y) + float(xb) * s + float(yb) * c
+            color = m.get("color") or ("light" if mid == 0 else "dark")
+
+            cur = self.baskets.get(mid)
+            if cur is not None and math.hypot(wx - cur["x"], wy - cur["y"]) <= self.max_jump_m:
+                cur["x"] = 0.35 * wx + 0.65 * cur["x"]
+                cur["y"] = 0.35 * wy + 0.65 * cur["y"]
+                cur["view_x"] = float(robot_x)
+                cur["view_y"] = float(robot_y)
+                cur["last_seen"] = ts
+                cur["hits"] = cur.get("hits", 1) + 1
+                self._pending.pop(mid, None)
+                changed = True
+                continue
+
+            pend = self._pending.get(mid)
+            if pend is not None and math.hypot(wx - pend["x"], wy - pend["y"]) <= self.max_jump_m:
+                hits = pend["hits"] + 1
+                px = 0.5 * wx + 0.5 * pend["x"]
+                py = 0.5 * wy + 0.5 * pend["y"]
+            else:
+                hits = 1
+                px, py = wx, wy
+            self._pending[mid] = {"x": px, "y": py, "view_x": float(robot_x), "view_y": float(robot_y), "hits": hits}
+
+            if hits >= self.confirm_hits:
+                action = "moved" if cur is not None else "found"
+                self.baskets[mid] = {
+                    "id": mid,
+                    "color": color,
+                    "x": px,
+                    "y": py,
+                    "view_x": float(robot_x),
+                    "view_y": float(robot_y),
+                    "last_seen": ts,
+                    "hits": hits,
+                }
+                self._pending.pop(mid, None)
+                changed = True
+                events.append("%s ID%d (%s) at (%.2f, %.2f)" % (action, mid, color, px, py))
+
+        return changed, events
+
+    def invalidate(self, marker_id):
+        """Drop cached pose for `marker_id` when a basket is moved or missing at its old spot."""
+        mid = int(marker_id)
+        existed = mid in self.baskets or mid in self._pending
+        self.baskets.pop(mid, None)
+        self._pending.pop(mid, None)
+        return existed
+
+    def get(self, marker_id):
+        info = self.baskets.get(int(marker_id))
+        return dict(info) if info is not None else None
+
+    def is_near_basket(self, wx, wy, radius_m=0.45):
+        if radius_m <= 0.0 or not self.baskets:
+            return False
+        return any(math.hypot(wx - b["x"], wy - b["y"]) <= radius_m for b in self.baskets.values())
+
+    def compute_staging_pose(
+        self, marker_id, arena_mask, origin_x, origin_y, resolution, robot_x, robot_y, staging_dist=0.80
+    ):
+        """Return safe `(sx, sy, yaw)` in front of basket `marker_id` facing the basket center."""
+        info = self.baskets.get(int(marker_id))
+        if info is None:
+            return None
+        bx, by = info["x"], info["y"]
+        vx, vy = info.get("view_x", robot_x), info.get("view_y", robot_y)
+        dx, dy = vx - bx, vy - by
+        norm = math.hypot(dx, dy)
+        if norm < 0.25:
+            dx, dy = robot_x - bx, robot_y - by
+            norm = math.hypot(dx, dy)
+        base_ang = math.atan2(dy, dx) if norm >= 1e-3 else 0.0
+
+        h, w = arena_mask.shape if arena_mask is not None else (0, 0)
+        for dist in (float(staging_dist), 0.70, 0.95, 0.60, 1.10):
+            for deg in (0.0, 15.0, -15.0, 30.0, -30.0, 45.0, -45.0):
+                ang = base_ang + math.radians(deg)
+                sx = bx + dist * math.cos(ang)
+                sy = by + dist * math.sin(ang)
+                if arena_mask is None:
+                    return (sx, sy, math.atan2(by - sy, bx - sx))
+                ix = int(math.floor((sx - origin_x) / resolution))
+                iy = int(math.floor((sy - origin_y) / resolution))
+                if 0 <= iy < h and 0 <= ix < w and bool(arena_mask[iy, ix]):
+                    return (sx, sy, math.atan2(by - sy, bx - sx))
+
+        sx = bx + float(staging_dist) * math.cos(base_ang)
+        sy = by + float(staging_dist) * math.sin(base_ang)
+        return (sx, sy, math.atan2(by - sy, bx - sx))
+
+
 def _stop_process_tree(proc):
     """Gracefully stop a process group started with start_new_session=True."""
     if proc is None or proc.poll() is not None:
@@ -484,11 +604,16 @@ def _save_slam_map(prefix):
     )
 
 
-def _publish_overlay(cv2, debug_pub, Image, orb, wrist, g_o, g_w, orb_title, wri_title, note, orb_rej=None, stop_box=None):
+def _publish_overlay(
+    cv2, debug_pub, Image, orb, wrist, g_o, g_w, orb_title, wri_title, note,
+    orb_rej=None, stop_box=None, aruco_markers=None, draw_aruco=None,
+):
     """Publish compact 640x240 side-by-side Orbbec + wrist overlay on ~image_result."""
     gp_draw_orb = orb_title[0](orb, g_o, orb_title[1])
     if orb_rej is not None and len(orb_title) > 2 and orb_title[2] is not None:
         orb_title[2](gp_draw_orb, orb_rej)
+    if aruco_markers and draw_aruco is not None:
+        draw_aruco(gp_draw_orb, aruco_markers)
     w_vis = orb_title[0](wrist, g_w, wri_title)
     if stop_box is not None:
         sx, sy, tol_x, tol_y = stop_box
@@ -501,7 +626,10 @@ def _publish_overlay(cv2, debug_pub, Image, orb, wrist, g_o, g_w, orb_title, wri
     debug_pub.publish(Image(height=240, width=640, encoding="bgr8", step=640 * 3, data=vis.tobytes()))
 
 
-def _publish_passive_overlay(cv2, gp, debug_pub, Image, latest, latest_lock, orb_title, wri_title, note):
+def _publish_passive_overlay(
+    cv2, gp, debug_pub, Image, latest, latest_lock, orb_title, wri_title, note,
+    aruco_markers=None,
+):
     """Publish passive dual-camera overlay frame without triggering detection."""
     with latest_lock:
         orb_m = latest.get(gp.ORB_RGB)
@@ -512,7 +640,120 @@ def _publish_passive_overlay(cv2, gp, debug_pub, Image, latest, latest_lock, orb
     wrist = gp.ros_image_to_bgr(wri_m)
     if orb is None or wrist is None:
         return
-    _publish_overlay(cv2, debug_pub, Image, orb, wrist, None, None, (gp.draw, orb_title), wri_title, note)
+    _publish_overlay(
+        cv2, debug_pub, Image, orb, wrist, None, None,
+        (gp.draw, orb_title), wri_title, note,
+        aruco_markers=aruco_markers, draw_aruco=gp.draw_aruco_markers,
+    )
+
+
+def _publish_basket_markers(baskets_pub, rospy, basket_reg, staging_pose=None):
+    """Publish RViz MarkerArray showing Light (ID 0), Dark (ID 1), and optional staging target."""
+    if baskets_pub is None or basket_reg is None:
+        return
+    from visualization_msgs.msg import Marker, MarkerArray
+
+    now = rospy.Time.now()
+    arr = MarkerArray()
+    for mid in (0, 1):
+        info = basket_reg.get(mid)
+        cube = Marker()
+        cube.header.frame_id = "map"
+        cube.header.stamp = now
+        cube.ns = "baskets"
+        cube.id = mid
+        cube.type = Marker.CUBE
+        cube.pose.orientation.w = 1.0
+
+        txt = Marker()
+        txt.header.frame_id = "map"
+        txt.header.stamp = now
+        txt.ns = "basket_labels"
+        txt.id = mid
+        txt.type = Marker.TEXT_VIEW_FACING
+        txt.pose.orientation.w = 1.0
+
+        if info is not None:
+            cube.action = Marker.ADD
+            cube.pose.position.x = info["x"]
+            cube.pose.position.y = info["y"]
+            cube.pose.position.z = 0.075
+            cube.scale.x = 0.30
+            cube.scale.y = 0.30
+            cube.scale.z = 0.15
+            if mid == 0:
+                cube.color.r, cube.color.g, cube.color.b, cube.color.a = (1.0, 0.92, 0.20, 0.90)
+                label = "LIGHT (ID 0)"
+            else:
+                cube.color.r, cube.color.g, cube.color.b, cube.color.a = (0.20, 0.55, 1.00, 0.90)
+                label = "DARK (ID 1)"
+
+            txt.action = Marker.ADD
+            txt.pose.position.x = info["x"]
+            txt.pose.position.y = info["y"]
+            txt.pose.position.z = 0.48
+            txt.scale.z = 0.14
+            txt.color.r, txt.color.g, txt.color.b, txt.color.a = (1.0, 1.0, 1.0, 0.95)
+            txt.text = label
+        else:
+            cube.action = Marker.DELETE
+            txt.action = Marker.DELETE
+
+        arr.markers.append(cube)
+        arr.markers.append(txt)
+
+    stg = Marker()
+    stg.header.frame_id = "map"
+    stg.header.stamp = now
+    stg.ns = "basket_staging"
+    stg.id = 10
+    stg.type = Marker.SPHERE
+    stg.pose.orientation.w = 1.0
+    if staging_pose is not None:
+        stg.action = Marker.ADD
+        stg.pose.position.x = float(staging_pose[0])
+        stg.pose.position.y = float(staging_pose[1])
+        stg.pose.position.z = 0.08
+        stg.scale.x = stg.scale.y = stg.scale.z = 0.16
+        stg.color.r, stg.color.g, stg.color.b, stg.color.a = (0.10, 1.00, 0.30, 0.85)
+    else:
+        stg.action = Marker.DELETE
+    arr.markers.append(stg)
+    baskets_pub.publish(arr)
+
+
+def _scan_and_update_baskets(
+    args, gp, latest, latest_lock, cam_info_ctx, tf_edges, tf_lock, basket_reg, baskets_pub, rospy,
+    latest_ts=None,
+):
+    """Run passive ArUco scan on latest Orbbec frame, update BasketRegistry + RViz2, return markers."""
+    if basket_reg is None or args.no_pick:
+        return []
+    now_m = time.monotonic()
+    with latest_lock:
+        orb_m = latest.get(gp.ORB_RGB)
+        dep_m = latest.get(gp.ORB_DEPTH)
+        dep_age = (now_m - latest_ts.get(gp.ORB_DEPTH, now_m)) if latest_ts is not None else 0.0
+    if orb_m is None:
+        return []
+    orb = gp.ros_image_to_bgr(orb_m)
+    if orb is None:
+        return []
+    depth = gp.ros_depth_to_m(dep_m) if (dep_m is not None and dep_age <= 3.0) else None
+    markers = gp.detect_aruco_markers(
+        orb, depth, camera_k=cam_info_ctx.get("K"), dist_coeffs=cam_info_ctx.get("D"),
+        marker_size_m=args.marker_size, target_ids=(0, 1),
+    )
+    if markers:
+        with tf_lock:
+            tf_cur = _resolve_tf_chain(tf_edges, "map", "base_footprint")
+        if tf_cur is not None:
+            changed, events = basket_reg.update_from_detections(markers, tf_cur[0], tf_cur[1], tf_to_yaw(tf_cur))
+            for ev in events:
+                print("[BASKET] %s" % ev, flush=True)
+            if changed:
+                _publish_basket_markers(baskets_pub, rospy, basket_reg)
+    return markers
 
 
 def _move_to_pose(client, MoveBaseGoal, GoalStatus, rospy, x, y, yaw, timeout_s, scan_time=None, on_tick=None):
@@ -666,7 +907,7 @@ def _run_approach_and_pick(
                     note = "lost garment during approach"
                 if (time.time() - t0) > max_search_s and not args.no_drive_pick:
                     stop_wheels()
-                    return False
+                    return False, None
         else:
             if g_w is None:
                 settle_hits = 0
@@ -679,7 +920,7 @@ def _run_approach_and_pick(
                     note = "wrist lost (%d/%d)" % (wrist_lost, gp.WRIST_LOST_LIMIT)
                 if wrist_lost >= gp.WRIST_LOST_LIMIT:
                     stop_wheels()
-                    return False
+                    return False, None
             else:
                 wrist_lost = 0
                 vx, wz, settled = gp.compute_wrist_approach_cmd(
@@ -694,7 +935,8 @@ def _run_approach_and_pick(
                     if not args.no_drive_pick and settle_hits >= gp.SETTLE_HITS:
                         stop_wheels()
                         if args.pick_mode == "macro-t":
-                            return gmb.macro_take_and_carry_right(rospy, joints_pub, grip_pulse, 2)
+                            ok_m = gmb.macro_take_and_carry_right(rospy, joints_pub, grip_pulse, 2)
+                            return bool(ok_m), (last_color if ok_m else None)
                         back_m = float(args.back_off)
                         if back_m > 0.0:
                             if arena_ctx is not None:
@@ -710,20 +952,21 @@ def _run_approach_and_pick(
                             else:
                                 back_m = min(back_m, max(0.0, float(state.get("back_min_m", 0.40)) - 0.25))
                             print("[PICK:grab] Post-grip back-off=%.2fm (requested=%.2fm)" % (back_m, args.back_off), flush=True)
-                        return gp.execute_grab_sequence(
+                        ok_g = gp.execute_grab_sequence(
                             rospy, joints_pub, pick_pose, carry_pose, grip_pulse, 2,
-                            cmd_pub=cmd_pub, back_m=back_m,
+                            sort_color=last_color, cmd_pub=cmd_pub, back_m=back_m,
                         )
+                        return bool(ok_g), (last_color if ok_g else None)
                     if args.no_drive_pick and settle_hits >= gp.SETTLE_HITS:
                         print("[NO-DRIVE-PICK] Settled cleanly inside stop box.", flush=True)
-                        return False
+                        return False, None
                 else:
                     settle_hits = 0
                     drive(vx, wz)
                     note = "wrist approach err=(%+.0f,%+.0f)" % (err_x, err_y)
             if (time.time() - t0) > gp.GRAB_TIMEOUT_S and not args.no_drive_pick:
                 stop_wheels()
-                return False
+                return False, None
 
         sx, sy = stop_px
         _publish_overlay(
@@ -738,6 +981,289 @@ def _run_approach_and_pick(
         time.sleep(max(0.0, 0.1 - (time.time() - loop_t)))
 
     stop_wheels()
+    return False, None
+
+
+def _deliver_to_basket(
+    args, gp, gmb, rospy, cv2, client, plan_srv, MoveBaseGoal, GoalStatus, PoseStamped, Image, Twist,
+    picked_color, points, yaws, nav_ctx, joints_pub, cmd_pub, debug_pub, latest, latest_lock, state, scan_time,
+    tf_edges, tf_lock, cam_info_ctx, basket_reg, baskets_pub, latest_ts=None,
+):
+    """Find matching ArUco basket (cached or by live search), dock cleanly in front, and release garment."""
+    color = picked_color if picked_color in gp.BASKET_ID_MAP else "light"
+    target_id = gp.BASKET_ID_MAP[color]
+    grip_pulse = gp.clamp(args.grip, gp.GRIPPER_MIN, gp.GRIPPER_MAX)
+
+    def stop_wheels():
+        for _ in range(5):
+            cmd_pub.publish(Twist())
+            time.sleep(0.03)
+
+    def scan_tick(stage, note_text, publish_img=True):
+        with latest_lock:
+            orb_m = latest.get(gp.ORB_RGB)
+            dep_m = latest.get(gp.ORB_DEPTH)
+            wri_m = latest.get(gp.WRIST)
+        orb = None if orb_m is None else gp.ros_image_to_bgr(orb_m)
+        depth = None if dep_m is None else gp.ros_depth_to_m(dep_m)
+        markers = []
+        if orb is not None:
+            markers = gp.detect_aruco_markers(
+                orb, depth, camera_k=cam_info_ctx.get("K"), dist_coeffs=cam_info_ctx.get("D"),
+                marker_size_m=args.marker_size, target_ids=(0, 1),
+            )
+            if markers:
+                with tf_lock:
+                    tf_cur = _resolve_tf_chain(tf_edges, "map", "base_footprint")
+                if tf_cur is not None:
+                    changed, events = basket_reg.update_from_detections(markers, tf_cur[0], tf_cur[1], tf_to_yaw(tf_cur))
+                    for ev in events:
+                        print("[BASKET] %s" % ev, flush=True)
+                    if changed:
+                        _publish_basket_markers(baskets_pub, rospy, basket_reg)
+        if publish_img and orb is not None and wri_m is not None:
+            wrist = gp.ros_image_to_bgr(wri_m)
+            if wrist is not None:
+                _publish_overlay(
+                    cv2, debug_pub, Image, orb, wrist, None, None,
+                    (gp.draw, "Orbbec [%s]" % stage), "wrist [%s]" % stage, note_text,
+                    aruco_markers=markers, draw_aruco=gp.draw_aruco_markers,
+                )
+        return markers
+
+    def find_target(markers):
+        for m in markers:
+            if m["id"] == target_id:
+                return m
+        return None
+
+    def align_and_check_dock():
+        stop_wheels()
+        t_dock0 = time.monotonic()
+        settle_hits = 0
+        lost_hits = 0
+        last_log = 0.0
+        while not rospy.is_shutdown():
+            loop_t = time.monotonic()
+            if (loop_t - scan_time[0]) > 2.0:
+                raise RuntimeError("LiDAR data stale during basket docking")
+            markers = scan_tick("dock", "docking ID%d (%s)" % (target_id, color), publish_img=False)
+            tm_det = find_target(markers)
+            with latest_lock:
+                orb_m = latest.get(gp.ORB_RGB)
+                wri_m = latest.get(gp.WRIST)
+            orb = None if orb_m is None else gp.ros_image_to_bgr(orb_m)
+            wrist = None if wri_m is None else gp.ros_image_to_bgr(wri_m)
+
+            if tm_det is None:
+                lost_hits += 1
+                settle_hits = 0
+                cmd_pub.publish(Twist())
+                note = "lost ID%d during dock (%d/10)" % (target_id, lost_hits)
+                if orb is not None and wrist is not None:
+                    _publish_overlay(
+                        cv2, debug_pub, Image, orb, wrist, None, None,
+                        (gp.draw, "Orbbec [dock]"), "wrist [dock]", note,
+                        aruco_markers=markers, draw_aruco=gp.draw_aruco_markers,
+                    )
+                if lost_hits >= 10:
+                    stop_wheels()
+                    return False
+            else:
+                lost_hits = 0
+                vx, wz, settled = gp.compute_basket_approach_cmd(
+                    tm_det["cx"], tm_det["dist_z"], stop_dist_m=args.basket_stop_dist
+                )
+                front_min = float(state.get("front_min_m", 0.30))
+                if vx > 0.0 and front_min < args.basket_front_stop:
+                    if abs(tm_det["cx"] - 320.0) <= gp.BASKET_STOP_TOL_X_PX * 1.4 and tm_det["dist_z"] <= args.basket_stop_dist + 0.14:
+                        settled = True
+                        vx = 0.0
+                        wz = 0.0
+                    else:
+                        vx = 0.0
+
+                if settled:
+                    settle_hits += 1
+                    cmd_pub.publish(Twist())
+                    note = "dock settled ID%d z=%.2f/%.2fm %d/%d" % (
+                        target_id, tm_det["dist_z"], args.basket_stop_dist, settle_hits, gp.BASKET_SETTLE_HITS
+                    )
+                    if orb is not None and wrist is not None:
+                        _publish_overlay(
+                            cv2, debug_pub, Image, orb, wrist, None, None,
+                            (gp.draw, "Orbbec [dock]"), "wrist [dock]", note,
+                            aruco_markers=markers, draw_aruco=gp.draw_aruco_markers,
+                        )
+                    if settle_hits >= gp.BASKET_SETTLE_HITS:
+                        stop_wheels()
+                        return True
+                else:
+                    settle_hits = 0
+                    if not args.no_drive_pick:
+                        tw = Twist()
+                        tw.linear.x = vx
+                        tw.angular.z = wz
+                        cmd_pub.publish(tw)
+                    note = "dock ID%d z=%.2f->%.2fm cx=%.0f (%s)" % (
+                        target_id, tm_det["dist_z"], args.basket_stop_dist, tm_det["cx"], tm_det["range_src"]
+                    )
+                    if orb is not None and wrist is not None:
+                        _publish_overlay(
+                            cv2, debug_pub, Image, orb, wrist, None, None,
+                            (gp.draw, "Orbbec [dock]"), "wrist [dock]", note,
+                            aruco_markers=markers, draw_aruco=gp.draw_aruco_markers,
+                        )
+            if (time.monotonic() - last_log) >= 1.0:
+                print("[BASKET-DOCK] " + note, flush=True)
+                last_log = time.monotonic()
+            if (time.monotonic() - t_dock0) > 45.0:
+                stop_wheels()
+                return False
+            time.sleep(max(0.0, 0.1 - (time.monotonic() - loop_t)))
+        stop_wheels()
+        return False
+
+    def drop_and_clear():
+        scan_tick("drop", "dropping %s garment into ID%d" % (color, target_id))
+        gp.execute_drop_sequence(
+            rospy, joints_pub, gp.DROP_POSES[args.drop_preset], grip_pulse, 2, return_pose=gmb.POSE_OBSERVE_WRIST
+        )
+        with tf_lock:
+            tf_end = _resolve_tf_chain(tf_edges, "map", "base_footprint")
+        back_clear = 0.25
+        if tf_end is not None and nav_ctx.get("arena_mask") is not None:
+            back_clear = safe_backoff_distance(
+                nav_ctx["arena_mask"], nav_ctx["x0"], nav_ctx["y0"], nav_ctx["res"],
+                tf_end[0], tf_end[1], tf_to_yaw(tf_end), 0.25,
+            )
+        if back_clear > 0.04 and not args.no_drive_pick:
+            rev_end = time.monotonic() + (back_clear / 0.10)
+            while time.monotonic() < rev_end and not rospy.is_shutdown():
+                if (time.monotonic() - scan_time[0]) > 2.0:
+                    break
+                tw = Twist()
+                tw.linear.x = -0.10
+                cmd_pub.publish(tw)
+                time.sleep(0.05)
+            stop_wheels()
+        gp.send_arm_pose(joints_pub, gmb.J1_CENTER, gmb.POSE_OBSERVE_WRIST, gmb.GRIPPER_MIN, 1)
+        time.sleep(1.1)
+        _publish_basket_markers(baskets_pub, rospy, basket_reg, staging_pose=None)
+        return True
+
+    def peek_for_target():
+        t_end = time.monotonic() + 2.0
+        while time.monotonic() < t_end and not rospy.is_shutdown():
+            if find_target(scan_tick("verify", "checking ID%d at staging" % target_id)) is not None:
+                return True
+            time.sleep(0.1)
+        for wz_dir in (0.30, -0.30):
+            if rospy.is_shutdown() or args.no_drive_pick:
+                break
+            p_end = time.monotonic() + 1.1
+            while time.monotonic() < p_end and not rospy.is_shutdown():
+                tw = Twist()
+                tw.angular.z = wz_dir
+                cmd_pub.publish(tw)
+                if find_target(scan_tick("peek", "scanning for ID%d" % target_id)) is not None:
+                    stop_wheels()
+                    return True
+                time.sleep(0.08)
+            stop_wheels()
+        return False
+
+    for _attempt in range(2):
+        if rospy.is_shutdown():
+            return False
+        info = basket_reg.get(target_id)
+        if info is not None:
+            with tf_lock:
+                tf_now = _resolve_tf_chain(tf_edges, "map", "base_footprint")
+            rx, ry = (tf_now[0], tf_now[1]) if tf_now is not None else (nav_ctx["home_x"], nav_ctx["home_y"])
+            stg = basket_reg.compute_staging_pose(
+                target_id, nav_ctx["arena_mask"], nav_ctx["x0"], nav_ctx["y0"], nav_ctx["res"], rx, ry, staging_dist=0.80
+            )
+            if stg is not None:
+                sx, sy, syaw = stg
+                _publish_basket_markers(baskets_pub, rospy, basket_reg, staging_pose=stg)
+                print("[BASKET] Routing %s garment to cached ID%d at (%.2f, %.2f) -> staging (%.2f, %.2f)" % (
+                    color, target_id, info["x"], info["y"], sx, sy
+                ), flush=True)
+                _move_to_pose(
+                    client, MoveBaseGoal, GoalStatus, rospy, sx, sy, syaw,
+                    max(args.timeout, 45.0), scan_time,
+                    on_tick=lambda: scan_tick("to-basket", "going to ID%d (%s)" % (target_id, color)),
+                )
+                if peek_for_target():
+                    if align_and_check_dock():
+                        return drop_and_clear()
+                print("[BASKET] ID%d missing or moved from (%.2f, %.2f); clearing stale pose & searching..." % (
+                    target_id, info["x"], info["y"]
+                ), flush=True)
+                basket_reg.invalidate(target_id)
+                _publish_basket_markers(baskets_pub, rospy, basket_reg, staging_pose=None)
+
+        print("[BASKET] Searching arena for ID%d (%s) while holding garment..." % (target_id, color), flush=True)
+        found_det = None
+        for (iy, ix), wyaw in zip(points, yaws):
+            if rospy.is_shutdown() or found_det is not None:
+                break
+            gx = nav_ctx["x0"] + (ix + 0.5) * nav_ctx["res"]
+            gy = nav_ctx["y0"] + (iy + 0.5) * nav_ctx["res"]
+            if basket_reg.is_near_basket(gx, gy, radius_m=args.basket_exclude_radius):
+                continue
+            tf_res = _lookup_tf_blocking(tf_edges, tf_lock, rospy, timeout_s=3.0)
+            if tf_res is None:
+                continue
+            start = PoseStamped()
+            start.header.frame_id = "map"
+            start.header.stamp = rospy.Time.now()
+            start.pose.position.x, start.pose.position.y, start.pose.position.z = tf_res[0], tf_res[1], tf_res[2]
+            start.pose.orientation.x, start.pose.orientation.y, start.pose.orientation.z, start.pose.orientation.w = (
+                tf_res[3], tf_res[4], tf_res[5], tf_res[6]
+            )
+            goal = MoveBaseGoal()
+            goal.target_pose.header = start.header
+            goal.target_pose.pose.position.x = gx
+            goal.target_pose.pose.position.y = gy
+            goal.target_pose.pose.orientation.z = math.sin(wyaw / 2.0)
+            goal.target_pose.pose.orientation.w = math.cos(wyaw / 2.0)
+            if not plan_srv(start, goal.target_pose, 0.0).plan.poses:
+                continue
+
+            client.send_goal(goal)
+            hits = 0
+            g_deadline = time.monotonic() + args.timeout
+            while not client.wait_for_result(rospy.Duration(0.08)):
+                if (time.monotonic() - scan_time[0]) > 2.0:
+                    raise RuntimeError("LiDAR data stale during basket search")
+                tm_det = find_target(scan_tick("search-basket", "searching ID%d (%s)" % (target_id, color)))
+                hits = hits + 1 if tm_det is not None else 0
+                if hits >= 2:
+                    client.cancel_all_goals()
+                    stop_wheels()
+                    client.wait_for_result(rospy.Duration(0.6))
+                    stop_wheels()
+                    time.sleep(0.15)
+                    scan_tick("search-basket", "locked ID%d" % target_id)
+                    found_det = tm_det
+                    break
+                if time.monotonic() > g_deadline or rospy.is_shutdown():
+                    client.cancel_goal()
+                    break
+
+        if found_det is None:
+            print("[BASKET] WARNING: ID%d (%s) not found anywhere in arena; holding garment safely." % (target_id, color), flush=True)
+            _publish_basket_markers(baskets_pub, rospy, basket_reg, staging_pose=None)
+            return False
+
+        if found_det["dist_z"] > 1.35 and basket_reg.get(target_id) is not None:
+            continue
+        if align_and_check_dock():
+            return drop_and_clear()
+
+    _publish_basket_markers(baskets_pub, rospy, basket_reg, staging_pose=None)
     return False
 
 
@@ -745,7 +1271,8 @@ def _run_patrol_loop(
     args, gp, gmb, rospy, cv2, client, plan_srv, MoveBaseGoal, GoalStatus, PoseStamped, Image, Twist,
     grid, x0, y0, res, start_rc, joints_pub, cmd_pub, debug_pub, latest, latest_lock, state, scan_time,
     tf_edges, tf_lock, wrist_floor_lab, orb_floor_lab, home_fallback=(0.0, 0.0, 0.0),
-    latest_map=None, map_lock=None, latest_ts=None
+    latest_map=None, map_lock=None, latest_ts=None,
+    cam_info_ctx=None, basket_reg=None, baskets_pub=None,
 ):
     """Execute looping serpentine waypoint patrol with arena-gated garment interrupt and pickup."""
     from nav_msgs.msg import Path as NavPath
@@ -831,9 +1358,19 @@ def _run_patrol_loop(
     drop_ctx = (drop_exclusions, args.drop_zone_radius)
     last_vis_log = [0.0]
     last_dep_warn = [0.0]
+    if cam_info_ctx is None:
+        cam_info_ctx = {"K": None, "D": None}
 
     def transit_tick(stage, note_text):
-        _publish_passive_overlay(cv2, gp, debug_pub, Image, latest, latest_lock, "Orbbec [%s]" % stage, "wrist [%s]" % stage, note_text)
+        markers = _scan_and_update_baskets(
+            args, gp, latest, latest_lock, cam_info_ctx, tf_edges, tf_lock,
+            basket_reg, baskets_pub, rospy, latest_ts=latest_ts,
+        )
+        _publish_passive_overlay(
+            cv2, gp, debug_pub, Image, latest, latest_lock,
+            "Orbbec [%s]" % stage, "wrist [%s]" % stage, note_text,
+            aruco_markers=markers,
+        )
 
     def check_interrupt():
         if args.no_pick or time.monotonic() < cooldown_until[0]:
@@ -864,6 +1401,17 @@ def _run_patrol_loop(
 
         with tf_lock:
             tf_cur = _resolve_tf_chain(tf_edges, "map", "base_footprint")
+        aruco_markers = gp.detect_aruco_markers(
+            orb, depth, camera_k=cam_info_ctx.get("K"), dist_coeffs=cam_info_ctx.get("D"),
+            marker_size_m=args.marker_size, target_ids=(0, 1),
+        )
+        if aruco_markers and basket_reg is not None and tf_cur is not None:
+            changed, events = basket_reg.update_from_detections(aruco_markers, tf_cur[0], tf_cur[1], tf_to_yaw(tf_cur))
+            for ev in events:
+                print("[BASKET] %s" % ev, flush=True)
+            if changed:
+                _publish_basket_markers(baskets_pub, rospy, basket_reg)
+
         g_o, orb_rej = gp.find_orbbec(orb, depth, floor_lab=orb_floor_lab, edge_margin=6, return_debug=True)
         if g_o is not None and g_o.get("ahead_m") is not None and tf_cur is not None:
             ryaw = tf_to_yaw(tf_cur)
@@ -873,13 +1421,22 @@ def _run_patrol_loop(
             elif is_in_drop_zone(drop_exclusions, args.drop_zone_radius, tf_cur[0], tf_cur[1], ryaw, g_o["ahead_m"], g_o["bearing"]):
                 orb_rej.append((g_o["box"], "drop-zone"))
                 g_o = None
+            elif basket_reg is not None:
+                theta_o = ryaw + g_o["bearing"]
+                ox_w = tf_cur[0] + g_o["ahead_m"] * math.cos(theta_o)
+                oy_w = tf_cur[1] + g_o["ahead_m"] * math.sin(theta_o)
+                if basket_reg.is_near_basket(ox_w, oy_w, radius_m=args.basket_exclude_radius):
+                    orb_rej.append((g_o["box"], "basket"))
+                    g_o = None
 
         g_w = gp.find_wrist(wrist, floor_lab=wrist_floor_lab, min_y=gp.WRIST_MIN_Y)
-        if g_w is not None and drop_exclusions and tf_cur is not None:
+        if g_w is not None and tf_cur is not None:
             ryaw = tf_to_yaw(tf_cur)
             wx = tf_cur[0] + 0.25 * math.cos(ryaw)
             wy = tf_cur[1] + 0.25 * math.sin(ryaw)
-            if any(math.hypot(wx - dx, wy - dy) <= args.drop_zone_radius for dx, dy in drop_exclusions):
+            if drop_exclusions and any(math.hypot(wx - dx, wy - dy) <= args.drop_zone_radius for dx, dy in drop_exclusions):
+                g_w = None
+            elif basket_reg is not None and basket_reg.is_near_basket(wx, wy, radius_m=args.basket_exclude_radius):
                 g_w = None
         if g_w is not None:
             cmd_pub.publish(Twist())
@@ -887,17 +1444,25 @@ def _run_patrol_loop(
         if (now_m - last_vis_log[0]) >= 3.0:
             rej_tags = [r for _, r in orb_rej[:3]]
             print(
-                "[PATROL-VISION] orb=%d/%d wri=%d/%d g_o=%s g_w=%s rej=%s ages=(%.1f,%.1f,%.1f)s drop_zones=%d"
+                "[PATROL-VISION] orb=%d/%d wri=%d/%d g_o=%s g_w=%s rej=%s baskets=%s ages=(%.1f,%.1f,%.1f)s"
                 % (
                     gate.orb_hits, gate.orb_hits_req, gate.wri_hits, gate.wri_hits_req,
                     (g_o["color"] if g_o else None), (g_w["color"] if g_w else None),
-                    rej_tags, orb_age, dep_age, wri_age, len(drop_exclusions),
+                    rej_tags, sorted(basket_reg.baskets.keys()) if basket_reg is not None else [],
+                    orb_age, dep_age, wri_age,
                 ),
                 flush=True,
             )
             last_vis_log[0] = now_m
-        note = "patrol orb=%d/%d wri=%d/%d" % (gate.orb_hits, gate.orb_hits_req, gate.wri_hits, gate.wri_hits_req)
-        _publish_overlay(cv2, debug_pub, Image, orb, wrist, g_o, g_w, (gp.draw, "Orbbec [patrol]", gp.draw_rejects), "wrist [patrol]", note, orb_rej=orb_rej)
+        note = "patrol orb=%d/%d wri=%d/%d bsk=%s" % (
+            gate.orb_hits, gate.orb_hits_req, gate.wri_hits, gate.wri_hits_req,
+            len(basket_reg.baskets) if basket_reg is not None else 0,
+        )
+        _publish_overlay(
+            cv2, debug_pub, Image, orb, wrist, g_o, g_w,
+            (gp.draw, "Orbbec [patrol]", gp.draw_rejects), "wrist [patrol]", note,
+            orb_rej=orb_rej, aruco_markers=aruco_markers, draw_aruco=gp.draw_aruco_markers,
+        )
         return triggered
 
     cycle = 0
@@ -950,20 +1515,31 @@ def _run_patrol_loop(
                     for _ in range(3):
                         cmd_pub.publish(Twist())
                         time.sleep(0.02)
-                    picked = _run_approach_and_pick(
+                    picked, picked_color = _run_approach_and_pick(
                         args, gp, gmb, rospy, latest, latest_lock, joints_pub, cmd_pub, debug_pub, state,
                         wrist_floor_lab, Image, Twist, orb_floor_lab=orb_floor_lab, arena_ctx=nav_ctx["arena_ctx"],
                         search_timeout=args.pick_search_timeout, drop_zones=drop_ctx,
                         start_phase=("grab" if trig_src == "wrist" else "search"),
                     )
-                    print("[PATROL-PICK] Pick result=%s" % picked, flush=True)
+                    print("[PATROL-PICK] Pick result=%s color=%s" % (picked, picked_color), flush=True)
                     post_cooldown = 2.5
                     if picked:
                         do_return, do_drop, do_continue = resolve_post_pick(
                             args.command, args.return_after_pick, args.no_return_after_pick,
                             args.no_drop, args.continue_after_pick, args.stop_after_pick,
                         )
-                        if do_return:
+                        if do_return and args.delivery_mode == "basket" and basket_reg is not None and do_drop and picked_color in gp.BASKET_ID_MAP:
+                            delivered = _deliver_to_basket(
+                                args, gp, gmb, rospy, cv2, client, plan_srv, MoveBaseGoal, GoalStatus, PoseStamped, Image, Twist,
+                                picked_color, points, yaws, nav_ctx, joints_pub, cmd_pub, debug_pub,
+                                latest, latest_lock, state, scan_time, tf_edges, tf_lock,
+                                cam_info_ctx, basket_reg, baskets_pub, latest_ts=latest_ts,
+                            )
+                            if not delivered:
+                                print("[PATROL-PICK] WARNING: Could not complete basket delivery; stopping safely holding %s garment." % picked_color, flush=True)
+                                return
+                            post_cooldown = 3.5
+                        elif do_return:
                             hx_t, hy_t, hyaw_t = nav_ctx["home_x"], nav_ctx["home_y"], nav_ctx["home_yaw"]
                             print("[PATROL-PICK] Returning to home (%.2f, %.2f, %.2f) carrying garment..." % (hx_t, hy_t, hyaw_t), flush=True)
                             ok_home = _move_to_pose(
@@ -1187,6 +1763,11 @@ def parse_args():
     p.add_argument("--tol-y", type=int, default=24, help="Wrist stop y tolerance px (default: 24)")
     p.add_argument("--back-off", type=float, default=0.30, help="Reverse m after grip closes before full lift, clamped by map clearance; 0 = off (default: 0.30)")
     p.add_argument("--wrist-exposure", type=int, default=90, help="Fixed v4l2 wrist exposure_absolute during mission; 0 = keep auto (default: 90)")
+    p.add_argument("--delivery-mode", choices=["basket", "home"], default="basket", help="Post-pick target: ArUco baskets (ID 0=light, 1=dark) or fixed home (default: basket)")
+    p.add_argument("--marker-size", type=float, default=0.10, help="Printed ArUco black square width in meters; measure with ruler (default: 0.10)")
+    p.add_argument("--basket-stop-dist", type=float, default=0.75, help="Target Orbbec-to-marker stop distance m before dropping into basket (default: 0.75)")
+    p.add_argument("--basket-front-stop", type=float, default=0.22, help="Tighter front LiDAR safety stop m during final basket docking (default: 0.22)")
+    p.add_argument("--basket-exclude-radius", type=float, default=0.45, help="Floor garment exclusion radius m around detected baskets (default: 0.45)")
     p.add_argument("--continue-after-pick", action="store_true", help="Resume remaining patrol waypoints after grab (default on in auto)")
     return p.parse_args()
 
@@ -1420,6 +2001,10 @@ def main():
         or args.pick_search_timeout <= 0
         or args.back_off < 0
         or args.wrist_exposure < 0
+        or args.marker_size <= 0
+        or args.basket_stop_dist <= 0
+        or args.basket_front_stop <= 0
+        or args.basket_exclude_radius < 0
     ):
         raise SystemExit("Invalid numeric settings")
 
@@ -1512,8 +2097,9 @@ def main():
         from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
         from nav_msgs.msg import OccupancyGrid
         from nav_msgs.srv import GetPlan
-        from sensor_msgs.msg import Image, LaserScan
+        from sensor_msgs.msg import CameraInfo, Image, LaserScan
         from tf2_msgs.msg import TFMessage
+        from visualization_msgs.msg import MarkerArray
 
         deadline = time.monotonic() + 45.0
         while not rosgraph.is_master_online():
@@ -1525,6 +2111,9 @@ def main():
         cmd_pub = rospy.Publisher("/jetauto_controller/cmd_vel", Twist, queue_size=1)
         joints_pub = rospy.Publisher("/servo_controllers/port_id_1/multi_id_pos_dur", MultiRawIdPosDur, queue_size=1)
         debug_pub = rospy.Publisher("~image_result", Image, queue_size=1)
+        baskets_pub = rospy.Publisher("/team2_mission/baskets", MarkerArray, queue_size=1, latch=True)
+        basket_reg = BasketRegistry(confirm_hits=3)
+        cam_info_ctx = {"K": None, "D": None}
         client = actionlib.SimpleActionClient("/move_base", MoveBaseAction)
         if not client.wait_for_server(rospy.Duration(45)):
             raise RuntimeError("move_base unavailable")
@@ -1564,9 +2153,15 @@ def main():
                     latest_ts[topic] = time.monotonic()
             rospy.Subscriber(topic, Image, _cb, queue_size=1, buff_size=2 ** 24)
 
+        def cam_info_cb(msg):
+            if cam_info_ctx["K"] is None and len(msg.K) == 9:
+                cam_info_ctx["K"] = np.array(msg.K, dtype=np.float64).reshape((3, 3))
+                cam_info_ctx["D"] = np.array(msg.D, dtype=np.float64).reshape((-1, 1)) if len(msg.D) else None
+
         rospy.Subscriber("/tf", TFMessage, tf_cb, queue_size=50)
         rospy.Subscriber("/tf_static", TFMessage, tf_cb, queue_size=20)
         rospy.Subscriber("/map", OccupancyGrid, map_cb, queue_size=2)
+        rospy.Subscriber(gp.ORB_CAM_INFO, CameraInfo, cam_info_cb, queue_size=1)
         if not args.no_pick:
             for t in (gp.ORB_RGB, gp.ORB_DEPTH, gp.WRIST):
                 img_cb(t)
@@ -1657,12 +2252,12 @@ def main():
                                 subprocess.run(["rosnode", "kill", "/explore"], check=False)
                                 client.cancel_all_goals()
                                 client.wait_for_result(rospy.Duration(3.0))
-                                picked = _run_approach_and_pick(
+                                picked, picked_color = _run_approach_and_pick(
                                     args, gp, gmb, rospy, latest, latest_lock, joints_pub, cmd_pub, debug_pub, state,
                                     wrist_floor_lab, Image, Twist, orb_floor_lab=orb_floor_lab,
                                     search_timeout=args.pick_search_timeout,
                                 )
-                                print("[EXPLORE-PICK] Pick result=%s; saving map to %s..." % (picked, prefix), flush=True)
+                                print("[EXPLORE-PICK] Pick result=%s color=%s; saving map to %s..." % (picked, picked_color, prefix), flush=True)
                                 _save_slam_map(prefix)
                                 return
                 time.sleep(0.2)
@@ -1729,6 +2324,10 @@ def main():
                     stop_reason = "explore-timeout %.0fs reached" % args.explore_timeout
                     break
                 if not args.no_pick and (time.monotonic() - last_overlay) >= 0.3:
+                    markers = _scan_and_update_baskets(
+                        args, gp, latest, latest_lock, cam_info_ctx, tf_edges, tf_lock,
+                        basket_reg, baskets_pub, rospy, latest_ts=latest_ts,
+                    )
                     with latest_lock:
                         orb_m = latest.get(gp.ORB_RGB)
                         wri_m = latest.get(gp.WRIST)
@@ -1739,7 +2338,9 @@ def main():
                             rem = max(0.0, args.explore_timeout - (time.monotonic() - exp_t0))
                             _publish_overlay(
                                 cv2, debug_pub, Image, orb, wrist, None, None,
-                                (gp.draw, "Orbbec [mapping]"), "wrist [mapping]", "Phase 1 mapping (%.0fs left)" % rem,
+                                (gp.draw, "Orbbec [mapping]"), "wrist [mapping]",
+                                "Phase 1 mapping (%.0fs left, bsk=%d)" % (rem, len(basket_reg.baskets)),
+                                aruco_markers=markers, draw_aruco=gp.draw_aruco_markers,
                             )
                             last_overlay = time.monotonic()
                 time.sleep(0.25)
@@ -1794,6 +2395,7 @@ def main():
                 grid, x0, y0, res, start_rc, joints_pub, cmd_pub, debug_pub, latest, latest_lock, state, scan_time,
                 tf_edges, tf_lock, wrist_floor_lab, orb_floor_lab, home_fallback=home_fallback,
                 latest_map=latest_map, map_lock=map_lock, latest_ts=latest_ts,
+                cam_info_ctx=cam_info_ctx, basket_reg=basket_reg, baskets_pub=baskets_pub,
             )
             return
 
@@ -1837,6 +2439,7 @@ def main():
             grid, x0, y0, res, start_rc, joints_pub, cmd_pub, debug_pub, latest, latest_lock, state, scan_time,
             tf_edges, tf_lock, wrist_floor_lab, orb_floor_lab,
             latest_map=latest_map, map_lock=map_lock, latest_ts=latest_ts,
+            cam_info_ctx=cam_info_ctx, basket_reg=basket_reg, baskets_pub=baskets_pub,
         )
 
     except KeyboardInterrupt:

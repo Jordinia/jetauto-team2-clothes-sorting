@@ -37,8 +37,8 @@ SERVO_MIN = 0
 SERVO_MAX = 1000
 
 J1_CENTER = 500
-J1_RIGHT = 150  # Light / White basket
-J1_LEFT = 850   # Dark / Colored basket
+J1_RIGHT = 150  # Dark garment carry (arm right up)
+J1_LEFT = 850   # Light garment carry (arm left up)
 
 POSE_OBSERVE = {2: 700, 3: 15, 4: 215, 5: 500}
 
@@ -109,8 +109,20 @@ GRAB_TIMEOUT_S = 60.0
 
 ORB_RGB = "/depth_cam/rgb/image_raw"
 ORB_DEPTH = "/depth_cam/depth/image_raw"
+ORB_CAM_INFO = "/depth_cam/rgb/camera_info"
 WRIST = "/usb_cam/image_raw"
 SCAN_TOPIC = "/scan"
+
+BASKET_ID_MAP = {"light": 0, "dark": 1}
+BASKET_COLOR_MAP = {0: "light", 1: "dark"}
+ARUCO_DICT_NAME = "DICT_4X4_50"
+ARUCO_DEFAULT_SIZE_M = 0.10
+BASKET_STOP_DIST_M = 0.75
+BASKET_STOP_TOL_M = 0.05
+BASKET_STOP_TOL_X_PX = 28
+BASKET_FRONT_SCAN_STOP_M = 0.22
+BASKET_SETTLE_HITS = 3
+_ARUCO_CACHE = {}
 
 
 def clamp(val, lo, hi):
@@ -388,6 +400,200 @@ def draw_rejects(bgr, rejected):
     return bgr
 
 
+def _get_aruco_detector(dict_name=ARUCO_DICT_NAME):
+    """Return cached `(aruco_dict, params, detector_or_None)` supporting OpenCV 3.x through 4.x."""
+    if dict_name in _ARUCO_CACHE:
+        return _ARUCO_CACHE[dict_name]
+    if not hasattr(cv2, "aruco") or not hasattr(cv2.aruco, dict_name):
+        return None, None, None
+    dict_id = getattr(cv2.aruco, dict_name)
+    if hasattr(cv2.aruco, "ArucoDetector"):
+        adict = cv2.aruco.getPredefinedDictionary(dict_id)
+        params = cv2.aruco.DetectorParameters()
+        if hasattr(params, "cornerRefinementMethod") and hasattr(cv2.aruco, "CORNER_REFINE_SUBPIX"):
+            params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+        detector = cv2.aruco.ArucoDetector(adict, params)
+    else:
+        adict = cv2.aruco.Dictionary_get(dict_id) if hasattr(cv2.aruco, "Dictionary_get") else cv2.aruco.getPredefinedDictionary(dict_id)
+        params = cv2.aruco.DetectorParameters_create() if hasattr(cv2.aruco, "DetectorParameters_create") else cv2.aruco.DetectorParameters()
+        if hasattr(params, "cornerRefinementMethod") and hasattr(cv2.aruco, "CORNER_REFINE_SUBPIX"):
+            params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+        detector = None
+    _ARUCO_CACHE[dict_name] = (adict, params, detector)
+    return _ARUCO_CACHE[dict_name]
+
+
+def _camera_k_matrix(camera_k=None):
+    """Convert `(fx, fy, cx, cy)` or 3x3 array into float64 intrinsic matrix."""
+    if camera_k is None:
+        fx, fy, cx, cy = ORB_K
+        return np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+    arr = np.asarray(camera_k, dtype=np.float64)
+    if arr.shape == (3, 3):
+        return arr
+    if arr.size == 9:
+        return arr.reshape((3, 3))
+    fx, fy, cx, cy = [float(v) for v in arr.ravel()[:4]]
+    return np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+
+def detect_aruco_markers(
+    bgr,
+    depth_m=None,
+    camera_k=None,
+    dist_coeffs=None,
+    marker_size_m=ARUCO_DEFAULT_SIZE_M,
+    target_ids=(0, 1),
+    dict_name=ARUCO_DICT_NAME,
+):
+    """Detect raised ArUco markers in full RGB frame and fuse Orbbec depth with solvePnP range."""
+    if bgr is None or bgr.size == 0:
+        return []
+    adict, params, detector = _get_aruco_detector(dict_name)
+    if adict is None:
+        return []
+
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
+    if detector is not None:
+        corners, ids, _ = detector.detectMarkers(gray)
+    else:
+        corners, ids, _ = cv2.aruco.detectMarkers(gray, adict, parameters=params)
+    if ids is None or len(ids) == 0:
+        return []
+
+    k_mat = _camera_k_matrix(camera_k)
+    d_vec = np.zeros((5, 1), dtype=np.float64) if dist_coeffs is None else np.asarray(dist_coeffs, dtype=np.float64).reshape((-1, 1))
+    s = float(marker_size_m)
+    hs = 0.5 * s
+    obj_pts = np.array(
+        [[-hs, hs, 0.0], [hs, hs, 0.0], [hs, -hs, 0.0], [-hs, -hs, 0.0]],
+        dtype=np.float64,
+    )
+    pnp_flags = []
+    for attr in ("SOLVEPNP_IPPE_SQUARE", "SOLVEPNP_IPPE", "SOLVEPNP_ITERATIVE"):
+        val = getattr(cv2, attr, None)
+        if val is not None and val not in pnp_flags:
+            pnp_flags.append(val)
+
+    h_img, w_img = bgr.shape[:2]
+    z_aligned = None
+    if depth_m is not None and depth_m.size > 0:
+        if (w_img, h_img) == (640, 480):
+            z_aligned = cv2.remap(depth_m, _MAPS[0], _MAPS[1], cv2.INTER_NEAREST)
+        else:
+            z_aligned = cv2.resize(depth_m, (w_img, h_img), interpolation=cv2.INTER_NEAREST)
+
+    allow = None if target_ids is None else set(int(i) for i in target_ids)
+    out = []
+    for raw_c, raw_id in zip(corners, ids.ravel()):
+        mid = int(raw_id)
+        if allow is not None and mid not in allow:
+            continue
+        pts = np.asarray(raw_c, dtype=np.float32).reshape((4, 2))
+        cx = float(pts[:, 0].mean())
+        cy = float(pts[:, 1].mean())
+        edges = [float(np.linalg.norm(pts[(i + 1) % 4] - pts[i])) for i in range(4)]
+        side_px = sum(edges) / 4.0
+        if side_px < 10.0:
+            continue
+
+        pnp_z = None
+        img_pts = pts.astype(np.float64)
+        for flag in pnp_flags:
+            try:
+                ok, _rvec, tvec = cv2.solvePnP(obj_pts, img_pts, k_mat, d_vec, flags=flag)
+            except cv2.error:
+                ok, tvec = False, None
+            if ok and tvec is not None and np.isfinite(tvec).all():
+                tz = float(tvec.ravel()[2])
+                if 0.10 <= tz <= 6.0:
+                    pnp_z = tz
+                    break
+
+        depth_z = None
+        if z_aligned is not None:
+            inner = (0.80 * (pts - np.array([cx, cy], dtype=np.float32)) + np.array([cx, cy], dtype=np.float32))
+            poly = np.round(inner).astype(np.int32)
+            poly[:, 0] = np.clip(poly[:, 0], 0, w_img - 1)
+            poly[:, 1] = np.clip(poly[:, 1], 0, h_img - 1)
+            mask = np.zeros((h_img, w_img), dtype=np.uint8)
+            cv2.fillConvexPoly(mask, poly, 1)
+            n_mask = int(mask.sum())
+            if n_mask > 0:
+                zv = z_aligned[mask > 0]
+                zv = zv[np.isfinite(zv) & (zv >= NEAR_MM / 1000.0) & (zv <= 4.0)]
+                if zv.size >= 12 and zv.size >= 0.20 * n_mask:
+                    depth_z = float(np.median(zv))
+
+        if depth_z is not None:
+            dist_z = depth_z
+            range_src = "depth+pnp" if pnp_z is not None else "depth"
+        elif pnp_z is not None:
+            dist_z = pnp_z
+            range_src = "pnp"
+        else:
+            dist_z = (float(k_mat[0, 0]) * s) / max(1.0, side_px)
+            range_src = "px"
+
+        bearing = math.atan2(float(k_mat[0, 2]) - cx, float(k_mat[0, 0]))
+        x_opt = (cx - float(k_mat[0, 2])) * dist_z / float(k_mat[0, 0])
+        out.append({
+            "id": mid,
+            "color": BASKET_COLOR_MAP.get(mid),
+            "cx": cx,
+            "cy": cy,
+            "corners": pts,
+            "side_px": float(side_px),
+            "bearing": float(bearing),
+            "dist_z": float(dist_z),
+            "pnp_z": pnp_z,
+            "depth_z": depth_z,
+            "range_src": range_src,
+            "x_base": float(ORB_X + dist_z),
+            "y_base": float(-x_opt),
+        })
+
+    out.sort(key=lambda item: item["dist_z"])
+    return out
+
+
+def draw_aruco_markers(bgr, markers):
+    """Draw detected ArUco basket markers (ID 0 light, ID 1 dark) onto RGB image."""
+    for m in markers or ():
+        pts = np.round(m["corners"]).astype(np.int32).reshape((-1, 1, 2))
+        col = (255, 220, 0) if m["id"] == 0 else (255, 80, 220)
+        cv2.polylines(bgr, [pts], True, col, 2)
+        cx, cy = int(round(m["cx"])), int(round(m["cy"]))
+        cv2.circle(bgr, (cx, cy), 5, col, -1)
+        tag = "ID%d %s %.2fm" % (m["id"], (m.get("color") or "?"), m["dist_z"])
+        tx = max(6, min(bgr.shape[1] - 180, cx - 45))
+        ty = max(46, cy - 12)
+        cv2.putText(bgr, tag, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.52, col, 2)
+    return bgr
+
+
+def compute_basket_approach_cmd(
+    cx,
+    dist_z,
+    stop_dist_m=BASKET_STOP_DIST_M,
+    img_cx=320.0,
+    tol_x=BASKET_STOP_TOL_X_PX,
+    tol_z=BASKET_STOP_TOL_M,
+):
+    """Compute stiction-aware `(vx, wz, settled)` to center ArUco basket at `stop_dist_m`."""
+    err_x = float(img_cx - cx)
+    err_z = float(dist_z - stop_dist_m)
+    if abs(err_x) <= tol_x and abs(err_z) <= tol_z:
+        return 0.0, 0.0, True
+
+    wz = math.copysign(max(0.18, min(0.38, 0.0022 * abs(err_x))), err_x) if abs(err_x) > tol_x else 0.0
+    if abs(err_x) > 75.0:
+        vx = 0.0
+    else:
+        vx = math.copysign(max(0.06, min(0.12, 0.25 * abs(err_z))), err_z) if abs(err_z) > tol_z else 0.0
+    return vx, wz, False
+
+
 def self_check():
     floor = np.full((480, 640, 3), (60, 85, 125), np.uint8)
     assert find_orbbec(floor) is None and find_wrist(floor) is None
@@ -491,11 +697,29 @@ def self_check():
     vx, wz, settled = compute_wrist_approach_cmd(333, 380, 333, 310, 28, 24)
     assert (not settled) and vx <= -0.06 and wz == 0.0
 
-    # Post-lift carry rotation: default RIGHT (150) to clear Orbbec view, or sort side
+    # Post-lift carry rotation: light -> LEFT (850), dark/default -> RIGHT (150)
     assert resolve_carry_j1() == J1_RIGHT
-    assert resolve_carry_j1(sort_color="light") == J1_RIGHT
-    assert resolve_carry_j1(sort_color="dark") == J1_LEFT
+    assert resolve_carry_j1(sort_color="light") == J1_LEFT
+    assert resolve_carry_j1(sort_color="dark") == J1_RIGHT
     assert resolve_carry_j1(keep_center=True) is None
+
+    # ArUco detection (ID 0=light, ID 1=dark) with depth+PnP range and basket centering control
+    if hasattr(cv2, "aruco"):
+        adict, _, _ = _get_aruco_detector()
+        aruco_scene = np.full((480, 640, 3), (180, 180, 180), np.uint8)
+        if hasattr(cv2.aruco, "generateImageMarker"):
+            mk0 = cv2.aruco.generateImageMarker(adict, 0, 80)
+        else:
+            mk0 = cv2.aruco.drawMarker(adict, 0, 80)
+        aruco_scene[140:220, 280:360] = cv2.cvtColor(mk0, cv2.COLOR_GRAY2BGR)
+        d_aruco = np.zeros((480, 640), dtype=np.float32)
+        d_aruco[140:220, 280:360] = 0.85
+        found_ar = detect_aruco_markers(aruco_scene, d_aruco, marker_size_m=0.10)
+        assert len(found_ar) == 1 and found_ar[0]["id"] == 0 and found_ar[0]["color"] == "light", found_ar
+        assert abs(found_ar[0]["dist_z"] - 0.85) < 0.02, found_ar
+        assert compute_basket_approach_cmd(320.0, 0.75) == (0.0, 0.0, True)
+        b_vx, b_wz, b_set = compute_basket_approach_cmd(260.0, 1.10)
+        assert (not b_set) and b_vx >= 0.06 and b_wz >= 0.18, (b_vx, b_wz, b_set)
 
     # Grip-and-reverse pose sits between the floor pick pose and the carry pose on every joint
     mid = back_off_lift_pose(PICK_POSES["far"], CARRY_POSES["high"])
@@ -565,10 +789,10 @@ def send_arm_pose(pub, j1_pulse, arm_dict, grip_pulse, duration_sec):
 
 
 def resolve_carry_j1(sort_color=None, keep_center=False):
-    """Return post-lift base J1 pulse: default RIGHT (150) to clear Orbbec, or color side."""
+    """Return post-lift base J1 pulse: light -> LEFT (850), dark/default -> RIGHT (150)."""
     if keep_center:
         return None
-    if sort_color == "dark":
+    if sort_color == "light":
         return J1_LEFT
     return J1_RIGHT
 
@@ -685,8 +909,10 @@ def parse_args():
     p.add_argument("--no-floor-cal", action="store_true", help="Disable startup frozen wrist floor calibration")
     p.add_argument("--back-off", type=float, default=0.30, help="Reverse this many m after the grip closes, before the full lift, 0 = off (default: 0.30)")
     p.add_argument("--wrist-exposure", type=int, default=WRIST_EXPOSURE, help="Fixed wrist exposure_absolute during the run, 0 = auto (default: %d)" % WRIST_EXPOSURE)
-    p.add_argument("--sort", action="store_true", help="Rotate base RIGHT (150) for light or LEFT (850) for dark instead of always RIGHT (150)")
+    p.add_argument("--sort", action="store_true", help="Rotate base LEFT (850) for light or RIGHT (150) for dark instead of always RIGHT (150)")
     p.add_argument("--keep-center", action="store_true", help="Keep base centered at J1=500 after lift instead of rotating RIGHT (150)")
+    p.add_argument("--test-aruco", action="store_true", help="Stationary Orbbec ArUco range/ID test (streams annotated view, no wheel/arm motion)")
+    p.add_argument("--marker-size", type=float, default=ARUCO_DEFAULT_SIZE_M, help="Printed ArUco black square width in meters (default: 0.10)")
     return p.parse_args()
 
 
@@ -699,7 +925,7 @@ def main():
     import rospy
     from geometry_msgs.msg import Twist
     from hiwonder_servo_msgs.msg import MultiRawIdPosDur
-    from sensor_msgs.msg import Image, LaserScan
+    from sensor_msgs.msg import CameraInfo, Image, LaserScan
 
     stop_px = (
         tuple(int(v.strip()) for v in args.stop_pixel.split(","))
@@ -721,7 +947,14 @@ def main():
     rospy.init_node("team2_garment_pick", disable_signals=True)
 
     latest = {}
-    state = {"foreign": None, "near": 0, "scan_blocked": False, "scan_ts": 0.0}
+    state = {"foreign": None, "near": 0, "scan_blocked": False, "scan_ts": 0.0, "cam_k": None, "cam_d": None}
+
+    def cam_info_cb(msg):
+        if state["cam_k"] is None and len(msg.K) == 9:
+            state["cam_k"] = np.array(msg.K, dtype=np.float64).reshape((3, 3))
+            state["cam_d"] = np.array(msg.D, dtype=np.float64).reshape((-1, 1)) if len(msg.D) else None
+
+    rospy.Subscriber(ORB_CAM_INFO, CameraInfo, cam_info_cb, queue_size=1)
 
     def store(topic):
         def cb(m):
@@ -779,11 +1012,46 @@ def main():
         cmd_pub.publish(t)
 
     end = time.time() + 15.0
-    while len(latest) < 3 and time.time() < end and not rospy.is_shutdown():
+    need_topics = {ORB_RGB, ORB_DEPTH} if args.test_aruco else {ORB_RGB, ORB_DEPTH, WRIST}
+    while not need_topics.issubset(latest.keys()) and time.time() < end and not rospy.is_shutdown():
         time.sleep(0.1)
-    if len(latest) < 3:
-        sys.exit("missing camera topics: %s" % sorted({ORB_RGB, ORB_DEPTH, WRIST} - set(latest)))
+    if not need_topics.issubset(latest.keys()):
+        sys.exit("missing camera topics: %s" % sorted(need_topics - set(latest)))
     time.sleep(0.5)
+
+    if args.test_aruco:
+        print("ArUco stationary test active (marker_size=%.3fm). Hold ID 0/1 in view; Ctrl+C to quit." % args.marker_size, flush=True)
+        last_print = 0.0
+        while not rospy.is_shutdown():
+            loop_t = time.time()
+            orb = ros_image_to_bgr(latest[ORB_RGB])
+            depth = ros_depth_to_m(latest[ORB_DEPTH])
+            if orb is not None:
+                markers = detect_aruco_markers(
+                    orb, depth, camera_k=state["cam_k"], dist_coeffs=state["cam_d"],
+                    marker_size_m=args.marker_size, target_ids=(0, 1),
+                )
+                vis = draw_aruco_markers(orb.copy(), markers)
+                cv2.putText(vis, "ArUco test size=%.3fm found=%d" % (args.marker_size, len(markers)), (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+                debug_pub.publish(Image(height=vis.shape[0], width=vis.shape[1], encoding="bgr8", step=vis.shape[1] * 3, data=vis.tobytes()))
+                if (time.time() - last_print) >= 0.5:
+                    if markers:
+                        parts = [
+                            "ID%d(%s) dist=%.3fm depth=%s pnp=%s src=%s cx=%.0f cy=%.0f side=%.1fpx"
+                            % (
+                                m["id"], m.get("color") or "?", m["dist_z"],
+                                ("%.3f" % m["depth_z"]) if m["depth_z"] is not None else "None",
+                                ("%.3f" % m["pnp_z"]) if m["pnp_z"] is not None else "None",
+                                m["range_src"], m["cx"], m["cy"], m["side_px"],
+                            )
+                            for m in markers
+                        ]
+                        print("[ARUCO-TEST] " + " | ".join(parts), flush=True)
+                    else:
+                        print("[ARUCO-TEST] no target marker (0/1) in view", flush=True)
+                    last_print = time.time()
+            time.sleep(max(0.0, 0.1 - (time.time() - loop_t)))
+        return
 
     print(
         "reach=%s stop_pixel=%s tol=(%d,%d) grip=%d %s; moving arm to observe pose"

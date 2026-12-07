@@ -29,13 +29,14 @@ import threading
 import time
 
 import rclpy
-from builtin_interfaces.msg import Time
+from builtin_interfaces.msg import Duration, Time
 from geometry_msgs.msg import PoseStamped, TransformStamped
 from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import LaserScan
 from tf2_msgs.msg import TFMessage
+from visualization_msgs.msg import Marker, MarkerArray
 
 
 def to_ros2_time(stamp_dict):
@@ -344,6 +345,49 @@ def parse_path(raw):
     return msg
 
 
+def parse_marker_array(raw):
+    msg = MarkerArray()
+    for item in raw.get("markers", []):
+        mk = Marker()
+        hdr = item.get("header", {})
+        mk.header.stamp = to_ros2_time(hdr.get("stamp"))
+        mk.header.frame_id = clean_frame_id(hdr.get("frame_id", "map")) or "map"
+        mk.ns = str(item.get("ns", ""))
+        mk.id = int(item.get("id", 0))
+        mk.type = int(item.get("type", 1))
+        mk.action = int(item.get("action", 0))
+
+        pose = item.get("pose", {})
+        pos = pose.get("position", {})
+        ori = pose.get("orientation", {})
+        mk.pose.position.x = safe_float(pos.get("x"), 0.0)
+        mk.pose.position.y = safe_float(pos.get("y"), 0.0)
+        mk.pose.position.z = safe_float(pos.get("z"), 0.0)
+        mk.pose.orientation.x = safe_float(ori.get("x"), 0.0)
+        mk.pose.orientation.y = safe_float(ori.get("y"), 0.0)
+        mk.pose.orientation.z = safe_float(ori.get("z"), 0.0)
+        mk.pose.orientation.w = safe_float(ori.get("w"), 1.0)
+
+        sc = item.get("scale", {})
+        mk.scale.x = safe_float(sc.get("x"), 0.1)
+        mk.scale.y = safe_float(sc.get("y"), 0.1)
+        mk.scale.z = safe_float(sc.get("z"), 0.1)
+
+        col = item.get("color", {})
+        mk.color.r = safe_float(col.get("r"), 1.0)
+        mk.color.g = safe_float(col.get("g"), 1.0)
+        mk.color.b = safe_float(col.get("b"), 1.0)
+        mk.color.a = safe_float(col.get("a"), 1.0)
+
+        lt = item.get("lifetime", {})
+        if isinstance(lt, dict):
+            mk.lifetime = Duration(sec=int(lt.get("secs", lt.get("sec", 0)) or 0), nanosec=int(lt.get("nsecs", lt.get("nanosec", 0)) or 0))
+        mk.frame_locked = bool(item.get("frame_locked", False))
+        mk.text = str(item.get("text", ""))
+        msg.markers.append(mk)
+    return msg
+
+
 class RosbridgeToRos2SlamBridge(Node):
     def __init__(self, args):
         super().__init__("jetauto_rosbridge_slam_bridge")
@@ -375,9 +419,10 @@ class RosbridgeToRos2SlamBridge(Node):
         self.pub_odom = self.create_publisher(Odometry, "/odom", reliable_scan_qos)
         self.pub_patrol_path = self.create_publisher(Path, "/team2_mission/patrol_path", transient_qos)
         self.pub_global_plan = self.create_publisher(Path, "/move_base/GlobalPlanner/plan", reliable_scan_qos)
+        self.pub_baskets = self.create_publisher(MarkerArray, "/team2_mission/baskets", transient_qos)
 
         self.static_tf_cache = {}
-        self.counts = {"map": 0, "scan": 0, "tf": 0, "tf_static": 0, "odom": 0, "path": 0}
+        self.counts = {"map": 0, "scan": 0, "tf": 0, "tf_static": 0, "odom": 0, "path": 0, "baskets": 0}
         self.last_map_dims = (0, 0)
 
     def handle_rosbridge_payload(self, payload_text):
@@ -421,6 +466,9 @@ class RosbridgeToRos2SlamBridge(Node):
         elif topic == "/move_base/GlobalPlanner/plan":
             self.pub_global_plan.publish(parse_path(msg_dict))
             self.counts["path"] += 1
+        elif topic == "/team2_mission/baskets":
+            self.pub_baskets.publish(parse_marker_array(msg_dict))
+            self.counts["baskets"] += 1
 
 
 def subscribe_topics(ws, args):
@@ -438,6 +486,8 @@ def subscribe_topics(ws, args):
         {"op": "subscribe", "id": "sub_patrol_path", "topic": "/team2_mission/patrol_path", "type": "nav_msgs/Path",
          "throttle_rate": 200, "queue_length": 1},
         {"op": "subscribe", "id": "sub_global_plan", "topic": "/move_base/GlobalPlanner/plan", "type": "nav_msgs/Path",
+         "throttle_rate": 200, "queue_length": 1},
+        {"op": "subscribe", "id": "sub_baskets", "topic": "/team2_mission/baskets", "type": "visualization_msgs/MarkerArray",
          "throttle_rate": 200, "queue_length": 1},
     ]
     for s in subs:
@@ -488,7 +538,7 @@ def main():
                     w, h = node.last_map_dims
                     print(
                         f"[LIVE] map={c['map']} ({w}x{h}), scan={c['scan']}, "
-                        f"tf={c['tf']}, tf_static={c['tf_static']}, odom={c['odom']}"
+                        f"tf={c['tf']}, tf_static={c['tf_static']}, odom={c['odom']}, baskets={c['baskets']}"
                     )
         except Exception as exc:
             if stop_event.is_set():
