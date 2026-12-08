@@ -11,7 +11,7 @@ and executing the 4-stage return-and-drop sequence:
   4. Return arm to Normal Compact Center ([500, 700, 15, 215, 500, 200])
 
 Hardware rules enforced:
-  - Integer seconds duration (>= 1) on /servo_controllers/port_id_1/multi_id_pos_dur
+  - Integer seconds duration (>= 1) on /servo_controllers/port_id_1/multi_id_pos_du
   - Gripper servo ID 10 clamped to [200, 700]
 """
 
@@ -22,7 +22,7 @@ import time
 
 import rospy
 from geometry_msgs.msg import Twist
-from hiwonder_servo_msgs.msg import MultiRawIdPosDur, RawIdPosDur
+from hiwonder_servo_msgs.msg import MultiRawIdPosDur, RawIdPosDu
 
 GRIPPER_MIN = 200
 GRIPPER_MAX = 700

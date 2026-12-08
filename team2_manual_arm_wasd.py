@@ -25,7 +25,7 @@ import time
 
 import rospy
 from geometry_msgs.msg import Twist
-from hiwonder_servo_msgs.msg import MultiRawIdPosDur, RawIdPosDur
+from hiwonder_servo_msgs.msg import MultiRawIdPosDur, RawIdPosDu
 from sensor_msgs.msg import Image
 
 try:
@@ -63,7 +63,7 @@ J1_RIGHT = 150   # Light / White basket
 
 HELP_BANNER = """
 ====================================================================
-  Team 2 JetAuto Pro — Manual Arm + Safe WASD + Snapshot Controller
+  Team 2 JetAuto Pro — Manual Arm + Safe WASD + Snapshot Controlle
 ====================================================================
   WHEELS (Base):
     w / s        : Forward (+lin) / Backward (-lin)
@@ -133,7 +133,7 @@ def ros_depth_to_uint16(msg):
         arr = np.ascontiguousarray(raw.reshape((h, step))[:, : w * nbytes_per_px]).view(dtype).reshape((h, w))
         if msg.is_bigendian and arr.dtype.itemsize > 1:
             arr = arr.byteswap()
-        return arr
+        return ar
 
     if enc in ("16uc1", "mono16"):
         return rows(2, np.uint16).copy()
@@ -161,8 +161,8 @@ def colorize_depth_mm(d, near_mm=500, far_mm=3000):
 class ManualArmWasdController:
     def __init__(self, args):
         self.args = args
-        self.linear_vel = args.linear
-        self.angular_vel = args.angular
+        self.linear_vel = args.linea
+        self.angular_vel = args.angula
         self.duration_arm = max(1, int(round(args.duration)))
         self.duration_grip = 1
         self.grip_pulse = clamp(args.grip_pulse, GRIPPER_MIN, GRIPPER_MAX)
@@ -358,7 +358,7 @@ class ManualArmWasdController:
     def save_snapshots(self):
         if cv2 is None:
             return "OpenCV (cv2) not available; use laptop_dataset_recorder.py for HTTP capture."
-        out_dir = self.args.dataset_dir
+        out_dir = self.args.dataset_di
         os.makedirs(out_dir, exist_ok=True)
         ts = time.strftime("%Y%m%d_%H%M%S") + f"_{int((time.time() % 1) * 1000):03d}"
         with self._img_lock:

@@ -585,7 +585,7 @@ def main():
 
     import rospy
     from geometry_msgs.msg import Twist
-    from hiwonder_servo_msgs.msg import MultiRawIdPosDur
+    from hiwonder_servo_msgs.msg import MultiRawIdPosDu
     from sensor_msgs.msg import Image, LaserScan
 
     rospy.init_node("team2_garment_macro_backup", disable_signals=True)

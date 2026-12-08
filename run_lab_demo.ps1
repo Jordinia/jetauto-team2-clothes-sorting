@@ -32,6 +32,11 @@ $RepoWin = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoWsl = "/mnt/d/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting"
 $StreamUrl = "http://${RobotIp}:8080/stream_viewer?topic=/team2_mission/image_result"
 
+function Format-Invariant {
+    param([double]$Value)
+    return $Value.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+}
+
 function Invoke-SshCmd {
     param([string]$RemoteCmd, [switch]$Tty)
     if ($Tty) {
@@ -125,7 +130,7 @@ if ($Deploy) {
     } finally {
         Pop-Location
     }
-    Invoke-SshCmd -Tty "zsh -c 'source ~/.zshrc; chmod +x ~/team2_ws/scripts/*.py ~/team2_ws/src/team2_autonomous_mission/scripts/team2_mission.py; cd ~/team2_ws && catkin_make && python3 ~/team2_ws/scripts/team2_garment_pick.py --self-check && python3 ~/team2_ws/src/team2_autonomous_mission/scripts/team2_mission.py --self-check'"
+    Invoke-SshCmd -Tty "zsh -c 'source ~/.zshrc; sed -i '\''s/\r$//'\'' ~/team2_ws/scripts/*.py ~/team2_ws/src/team2_autonomous_mission/scripts/team2_mission.py && chmod +x ~/team2_ws/scripts/*.py ~/team2_ws/src/team2_autonomous_mission/scripts/team2_mission.py; cd ~/team2_ws && catkin_make && python3 ~/team2_ws/scripts/team2_garment_pick.py --self-check && python3 ~/team2_ws/src/team2_autonomous_mission/scripts/team2_mission.py --self-check'"
 } else {
     Write-Host "[2/4] Skipping deploy (pass -Deploy to upload local changes first)."
 }
@@ -138,11 +143,11 @@ $missionFlags = @(
     "auto", $MapName,
     "--rosbridge",
     "--delivery-mode", $DeliveryMode,
-    "--marker-size", $MarkerSize,
-    "--basket-stop-dist", $BasketStopDist,
-    "--basket-front-stop", $BasketFrontStop,
-    "--basket-max-yaw-deg", $BasketMaxYawDeg,
-    "--basket-exclude-radius", $BasketExcludeRadius,
+    "--marker-size", (Format-Invariant $MarkerSize),
+    "--basket-stop-dist", (Format-Invariant $BasketStopDist),
+    "--basket-front-stop", (Format-Invariant $BasketFrontStop),
+    "--basket-max-yaw-deg", (Format-Invariant $BasketMaxYawDeg),
+    "--basket-exclude-radius", (Format-Invariant $BasketExcludeRadius),
     "--drop-preset", $DropPreset,
     "--explore-timeout", $ExploreTimeout
 )
