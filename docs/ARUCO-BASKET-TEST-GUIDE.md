@@ -21,7 +21,7 @@ Use this step-by-step guide in the lab to calibrate the exact ArUco square size 
 Run from Windows PowerShell on your laptop (`robot_413` / `tensorflow_good`):
 
 ```powershell
-$IP = "10.29.174.240"   # Replace with JetAuto's current IP
+$IP = "192.168.0.139"   # Replace with JetAuto's current IP
 cd D:\JOB\NTU\Projects\Class\Robotics\team2_clothes_sorting
 git pull origin main
 

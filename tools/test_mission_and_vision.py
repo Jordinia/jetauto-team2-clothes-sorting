@@ -403,6 +403,15 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
         vis = gp.draw_aruco_markers(scene.copy(), dets)
         self.assertEqual(vis.shape, scene.shape)
 
+        # Live Astra Pro Plus close-docking range (~0.59 m) must still fuse via depth+pnp
+        depth_close = np.full((480, 640), 0.59, dtype=np.float32)
+        dets_close = gp.detect_aruco_markers(scene, depth_m=depth_close, marker_size_m=0.10, target_ids=(0,))
+        self.assertEqual(len(dets_close), 1)
+        self.assertIsNotNone(dets_close[0]["depth_z"])
+        self.assertAlmostEqual(dets_close[0]["depth_z"], 0.59, places=2)
+        self.assertEqual(dets_close[0]["range_src"], "depth+pnp")
+        self.assertFalse(dets_close[0]["depth_mismatch"])
+
         # Depth/PnP mismatch (> max(0.15, 20%)) falls back to solvePnP with depth_mismatch=True
         depth_bad = np.full((480, 640), 2.0, dtype=np.float32)
         dets_bad = gp.detect_aruco_markers(scene, depth_m=depth_bad, marker_size_m=0.10, target_ids=(0,))

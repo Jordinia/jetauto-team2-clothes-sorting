@@ -117,6 +117,7 @@ BASKET_ID_MAP = {"light": 0, "dark": 1}
 BASKET_COLOR_MAP = {0: "light", 1: "dark"}
 ARUCO_DICT_NAME = "DICT_4X4_50"
 ARUCO_DEFAULT_SIZE_M = 0.10
+ARUCO_DEPTH_MIN_M = 0.45
 BASKET_STOP_DIST_M = 0.75
 BASKET_STOP_TOL_M = 0.05
 BASKET_STOP_TOL_X_PX = 28
@@ -554,7 +555,7 @@ def detect_aruco_markers(
             n_mask = int(mask.sum())
             if n_mask > 0:
                 zv = z_aligned[mask > 0]
-                zv = zv[np.isfinite(zv) & (zv >= NEAR_MM / 1000.0) & (zv <= 4.0)]
+                zv = zv[np.isfinite(zv) & (zv >= ARUCO_DEPTH_MIN_M) & (zv <= 4.0)]
                 if zv.size >= 12 and zv.size >= 0.20 * n_mask:
                     depth_z = float(np.median(zv))
 
