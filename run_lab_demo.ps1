@@ -15,7 +15,7 @@ param(
     [double]$MarkerSize = 0.10,
     [double]$BasketStopDist = 0.75,
     [double]$BasketFrontStop = 0.22,
-    [double]$BasketMaxYawDeg = 20.0,
+    [double]$BasketMaxYawDeg = 35.0,
     [double]$BasketExcludeRadius = 0.55,
     [ValidateSet("basket", "low", "full-horiz", "high-basket")]
     [string]$DropPreset = "basket",

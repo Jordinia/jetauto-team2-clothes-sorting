@@ -56,7 +56,7 @@ DEFAULT_STOP_PIXELS = {
 
 CARRY_POSES = {
     "high": {2: 375, 3: 435, 4: 575, 5: 500},     # z=0.583m high & forward carry
-    "compact": {2: 700, 3: 15, 4: 290, 5: 500},   # Compact folded pose (wider ID4=290)
+    "compact": {2: 700, 3: 15, 4: 315, 5: 500},   # Compact folded pose (wider ID4=315)
 }
 
 DROP_POSES = {
@@ -69,7 +69,7 @@ DROP_POSES = {
 # ---------------- vision & control tuning ----------------
 DARK_DL = -48
 DARK_MAX_L = 65
-LIGHT_DL = 38
+LIGHT_DL = 45
 EDGE_MIN = 45
 DARK_EDGE_MIN = 32
 COLOR_DC = 24
@@ -123,7 +123,7 @@ BASKET_STOP_TOL_M = 0.05
 BASKET_STOP_TOL_X_PX = 28
 BASKET_FRONT_SCAN_STOP_M = 0.22
 BASKET_SETTLE_HITS = 3
-BASKET_MAX_YAW_RAD = math.radians(20.0)
+BASKET_MAX_YAW_RAD = math.radians(35.0)
 _ARUCO_CACHE = {}
 
 
@@ -770,7 +770,8 @@ def self_check():
         assert 0.65 <= found_ar[0]["dist_z"] <= 0.75 and not found_ar[0]["depth_mismatch"], found_ar
         assert detect_aruco_markers(aruco_scene, d_aruco, camera_k=np.zeros((3, 3)), marker_size_m=0.10) == []
         assert compute_basket_approach_cmd(320.0, 0.75) == (0.0, 0.0, True)
-        assert compute_basket_approach_cmd(320.0, 0.75, marker_yaw=math.radians(30.0)) == (0.0, 0.0, False)
+        assert compute_basket_approach_cmd(320.0, 0.75, marker_yaw=math.radians(25.0)) == (0.0, 0.0, True)
+        assert compute_basket_approach_cmd(320.0, 0.75, marker_yaw=math.radians(45.0)) == (0.0, 0.0, False)
         b_vx, b_wz, b_set = compute_basket_approach_cmd(260.0, 1.10)
         assert (not b_set) and b_vx >= 0.06 and b_wz >= 0.18, (b_vx, b_wz, b_set)
 

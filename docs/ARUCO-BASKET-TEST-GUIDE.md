@@ -75,7 +75,7 @@ Why this step matters: when dropping clothes (`DROP_POSES["basket"]`), the gripp
 
 In `jetauto_pro.urdf`, the RPLIDAR A1 turret (`lidar_link`) sits at **`z = 0.1284 m` (`12.84 cm`)** above `base_footprint`. Shallow **8 to 10 cm** white baskets sit **below the horizontal laser plane** (only the rear card post or cardboard wall behind the basket sits high enough for the LiDAR beam).
 - Before trusting `--basket-front-stop` (default **`0.22 m`** from `base_footprint`) to catch the basket edge, inspect RViz2 in person and verify whether live red `/scan` dots appear on your basket front rim.
-- Even when the shallow rim passes beneath `/scan`, `team2_mission.py` protects the basket area by skipping patrol waypoints and floor garment detections within **`--basket-exclude-radius`** (default **`0.55 m`** around confirmed basket poses), stopping visually at `--basket-stop-dist`, and rejecting oblique approaches beyond **`--basket-max-yaw-deg`** (default **`20.0`** deg).
+- Even when the shallow rim passes beneath `/scan`, `team2_mission.py` protects the basket area by skipping patrol waypoints and floor garment detections within **`--basket-exclude-radius`** (default **`0.55 m`** around confirmed basket poses), stopping visually at `--basket-stop-dist`, and rejecting oblique approaches beyond **`--basket-max-yaw-deg`** (default **`35.0`** deg).
 - If a taller basket or marker stand triggers a front LiDAR pause a few centimeters before your ideal drop spot, measure from chassis center (`base_footprint`) to the basket front rim and adjust `--basket-front-stop` (for example, `0.20`).
 - Also confirm in WSL2 RViz2 (`Baskets` MarkerArray on `/team2_mission/baskets`) that **`LIGHT (ID 0)`** (yellow cube) and **`DARK (ID 1)`** (blue cube) appear in `/map` during mapping and patrol, and a green staging sphere appears before docking.
 
@@ -86,7 +86,7 @@ In `jetauto_pro.urdf`, the RPLIDAR A1 turret (`lidar_link`) sits at **`z = 0.128
 Close the standalone sensor terminals from Section 3 first so `team2_mission.py` can launch cleanly, then run with your calibrated flags:
 
 ```powershell
-.\run_lab_demo.ps1 -RobotIp $IP -MarkerSize 0.10 -BasketStopDist 0.75 -BasketFrontStop 0.22 -BasketMaxYawDeg 20 -BasketExcludeRadius 0.55
+.\run_lab_demo.ps1 -RobotIp $IP -MarkerSize 0.10 -BasketStopDist 0.75 -BasketFrontStop 0.22 -BasketMaxYawDeg 35 -BasketExcludeRadius 0.55
 ```
 
 (`run_lab_demo.ps1` also accepts `-DeliveryMode basket|home`; it defaults to `basket`.)
@@ -94,7 +94,7 @@ Close the standalone sensor terminals from Section 3 first so `team2_mission.py`
 Or launch manually on the robot with your measured values:
 
 ```powershell
-ssh -t jetauto@${IP} "zsh -c 'source ~/.zshrc; source ~/team2_ws/devel/setup.zsh; rosrun team2_autonomous_mission team2_mission.py auto arena_dec8 --rosbridge --marker-size 0.10 --basket-stop-dist 0.75 --basket-front-stop 0.22 --basket-max-yaw-deg 20 --basket-exclude-radius 0.55'"
+ssh -t jetauto@${IP} "zsh -c 'source ~/.zshrc; source ~/team2_ws/devel/setup.zsh; rosrun team2_autonomous_mission team2_mission.py auto arena_dec8 --rosbridge --marker-size 0.10 --basket-stop-dist 0.75 --basket-front-stop 0.22 --basket-max-yaw-deg 35 --basket-exclude-radius 0.55'"
 ```
 
 1. **Static test:** Keep the floor empty and baskets clearly visible during Phase 1 mapping so RViz2 marks both ID `0` and ID `1`. Once `[AUTO] Phase 3: Entering looping patrol` prints, drop a light and dark garment. Verify Light goes **arm left up (`J1=850`) -> ID 0**, and Dark goes **arm right up (`J1=150`) -> ID 1**, then resumes patrolling.

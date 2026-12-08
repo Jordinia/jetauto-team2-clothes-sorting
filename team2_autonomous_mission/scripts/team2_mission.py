@@ -1047,6 +1047,24 @@ def _run_approach_and_pick(
     return False, None
 
 
+def _safe_make_plan(plan_srv, client, rospy, start, target_pose, tol=0.0):
+    """Call `/move_base/make_plan` safely; cancel active nav on busy-state error and retry once."""
+    if plan_srv is None:
+        return []
+    for attempt in range(2):
+        try:
+            return plan_srv(start, target_pose, tol).plan.poses
+        except Exception as exc:
+            if attempt == 0 and client is not None:
+                client.cancel_all_goals()
+                client.wait_for_result(rospy.Duration(2.0))
+                time.sleep(0.3)
+                continue
+            print("[NAV] make_plan failed (%s); skipping waypoint" % exc, flush=True)
+            return []
+    return []
+
+
 def _deliver_to_basket(
     args, gp, gmb, rospy, cv2, client, plan_srv, MoveBaseGoal, GoalStatus, PoseStamped, Image, Twist,
     picked_color, points, yaws, nav_ctx, joints_pub, cmd_pub, debug_pub, latest, latest_lock, state, scan_time,
@@ -1134,7 +1152,7 @@ def _deliver_to_basket(
     def cancel_nav_and_stop():
         if client is not None:
             client.cancel_all_goals()
-            client.wait_for_result(rospy.Duration(0.5))
+            client.wait_for_result(rospy.Duration(3.0))
         stop_wheels()
 
     def align_and_check_dock():
@@ -1144,9 +1162,10 @@ def _deliver_to_basket(
         lost_hits = 0
         stale_hits = 0
         blocked_hits = 0
+        oblique_hits = 0
         last_dock_tok = None
         last_log = 0.0
-        max_yaw_rad = math.radians(getattr(args, "basket_max_yaw_deg", 20.0))
+        max_yaw_rad = math.radians(getattr(args, "basket_max_yaw_deg", 35.0))
 
         while not rospy.is_shutdown():
             loop_t = time.monotonic()
@@ -1210,6 +1229,7 @@ def _deliver_to_basket(
 
                 if blocked and vx == 0.0 and wz == 0.0:
                     blocked_hits += 1
+                    oblique_hits = 0
                     settle_hits = 0
                     cmd_pub.publish(Twist())
                     note = "dock blocked ID%d front=%.2fm back=%.2fm (%d/30)" % (
@@ -1226,6 +1246,7 @@ def _deliver_to_basket(
                         return False
                 elif settled:
                     blocked_hits = 0
+                    oblique_hits = 0
                     settle_hits += 1
                     cmd_pub.publish(Twist())
                     note = "dock settled ID%d z=%.2f/%.2fm %d/%d" % (
@@ -1240,16 +1261,36 @@ def _deliver_to_basket(
                     if settle_hits >= gp.BASKET_SETTLE_HITS:
                         stop_wheels()
                         return True
+                elif vx == 0.0 and wz == 0.0:
+                    blocked_hits = 0
+                    oblique_hits += 1
+                    settle_hits = 0
+                    cmd_pub.publish(Twist())
+                    yaw_deg = math.degrees(abs(tm_det.get("marker_yaw") or 0.0))
+                    note = "dock oblique ID%d yaw=%.0fdeg>%.0fdeg (%d/10)" % (
+                        target_id, yaw_deg, math.degrees(max_yaw_rad), oblique_hits
+                    )
+                    if orb is not None and wrist is not None:
+                        _publish_overlay(
+                            cv2, debug_pub, Image, orb, wrist, None, None,
+                            (gp.draw, "Orbbec [dock]"), "wrist [dock]", note,
+                            aruco_markers=markers, draw_aruco=gp.draw_aruco_markers,
+                        )
+                    if oblique_hits >= 10:
+                        stop_wheels()
+                        return False
                 else:
                     blocked_hits = 0
+                    oblique_hits = 0
                     settle_hits = 0
                     if not args.no_drive_pick:
                         tw = Twist()
                         tw.linear.x = vx
                         tw.angular.z = wz
                         cmd_pub.publish(tw)
-                    note = "dock ID%d z=%.2f->%.2fm cx=%.0f (%s)" % (
-                        target_id, tm_det["dist_z"], args.basket_stop_dist, tm_det["cx"], tm_det["range_src"]
+                    yaw_str = (" yaw=%.0fdeg" % math.degrees(tm_det["marker_yaw"])) if tm_det.get("marker_yaw") is not None else ""
+                    note = "dock ID%d z=%.2f->%.2fm cx=%.0f%s (%s)" % (
+                        target_id, tm_det["dist_z"], args.basket_stop_dist, tm_det["cx"], yaw_str, tm_det["range_src"]
                     )
                     if orb is not None and wrist is not None:
                         _publish_overlay(
@@ -1401,7 +1442,7 @@ def _deliver_to_basket(
             goal.target_pose.pose.position.y = gy
             goal.target_pose.pose.orientation.z = math.sin(wyaw / 2.0)
             goal.target_pose.pose.orientation.w = math.cos(wyaw / 2.0)
-            if not plan_srv(start, goal.target_pose, 0.0).plan.poses:
+            if not _safe_make_plan(plan_srv, client, rospy, start, goal.target_pose, 0.0):
                 continue
 
             client.send_goal(goal)
@@ -1676,7 +1717,7 @@ def _run_patrol_loop(
             goal.target_pose.pose.position.y = gy_p
             goal.target_pose.pose.orientation.z = math.sin(wyaw / 2.0)
             goal.target_pose.pose.orientation.w = math.cos(wyaw / 2.0)
-            if not plan_srv(start, goal.target_pose, 0.0).plan.poses:
+            if not _safe_make_plan(plan_srv, client, rospy, start, goal.target_pose, 0.0):
                 continue
             if time.monotonic() - scan_time[0] > 2.0:
                 raise RuntimeError("LiDAR data stale")
@@ -1953,7 +1994,7 @@ def parse_args():
     p.add_argument("--marker-size", type=float, default=0.10, help="Printed ArUco black square width in meters; measure with ruler (default: 0.10)")
     p.add_argument("--basket-stop-dist", type=float, default=0.75, help="Target Orbbec-to-marker stop distance m before dropping into basket (default: 0.75)")
     p.add_argument("--basket-front-stop", type=float, default=0.22, help="Tighter front LiDAR safety stop m during final basket docking (default: 0.22)")
-    p.add_argument("--basket-max-yaw-deg", type=float, default=20.0, help="Max horizontal ArUco marker angle deg allowed before drop release (default: 20)")
+    p.add_argument("--basket-max-yaw-deg", type=float, default=35.0, help="Max horizontal ArUco marker angle deg allowed before drop release (default: 35)")
     p.add_argument("--basket-exclude-radius", type=float, default=0.55, help="Floor patrol & garment exclusion radius m around detected baskets (default: 0.55)")
     p.add_argument("--continue-after-pick", action="store_true", help="Resume remaining patrol waypoints after grab (default on in auto)")
     return p.parse_args()

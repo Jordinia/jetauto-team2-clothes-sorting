@@ -440,7 +440,7 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
         self.assertIsNotNone(dets_skew[0]["marker_yaw"])
         self.assertGreater(abs(dets_skew[0]["marker_yaw"]), math.radians(20.0))
         _, _, settled_skew = gp.compute_basket_approach_cmd(
-            dets_skew[0]["cx"], 0.75, marker_yaw=dets_skew[0]["marker_yaw"],
+            dets_skew[0]["cx"], 0.75, marker_yaw=dets_skew[0]["marker_yaw"], max_yaw_rad=math.radians(20.0),
         )
         self.assertFalse(settled_skew)
 
@@ -452,10 +452,10 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
 
         self.assertEqual(gp.compute_basket_approach_cmd(320.0, 0.75), (0.0, 0.0, True))
         self.assertEqual(
-            gp.compute_basket_approach_cmd(320.0, 0.75, marker_yaw=math.radians(10.0)),
+            gp.compute_basket_approach_cmd(320.0, 0.75, marker_yaw=math.radians(25.0)),
             (0.0, 0.0, True),
         )
-        _, _, set_oblique = gp.compute_basket_approach_cmd(320.0, 0.75, marker_yaw=math.radians(30.0))
+        _, _, set_oblique = gp.compute_basket_approach_cmd(320.0, 0.75, marker_yaw=math.radians(45.0))
         self.assertFalse(set_oblique)
         # Large lateral offset (>75 px): turn in place with vx=0 before moving forward
         vx_turn, wz_turn, set_turn = gp.compute_basket_approach_cmd(200.0, 1.30)
@@ -546,7 +546,7 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
             self.assertAlmostEqual(parsed.marker_size, 0.10)
             self.assertAlmostEqual(parsed.basket_stop_dist, 0.75)
             self.assertAlmostEqual(parsed.basket_front_stop, 0.22)
-            self.assertAlmostEqual(parsed.basket_max_yaw_deg, 20.0)
+            self.assertAlmostEqual(parsed.basket_max_yaw_deg, 35.0)
             self.assertAlmostEqual(parsed.basket_exclude_radius, 0.55)
         finally:
             sys.argv = old_argv
@@ -633,10 +633,14 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
             auto_refresh_rgb=True,
             marker_dist=0.75,
             marker_cx=320.0,
+            marker_yaw=0.0,
             has_marker=True,
             drop_ok=True,
             confirm_hits=1,
             on_tick_step=None,
+            plan_srv=None,
+            points=None,
+            yaws=None,
         ):
             scan_time = [100.0]
             seq = [0]
@@ -690,7 +694,7 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
                 marker_size=0.10,
                 basket_stop_dist=0.75,
                 basket_front_stop=0.22,
-                basket_max_yaw_deg=20.0,
+                basket_max_yaw_deg=35.0,
                 basket_exclude_radius=0.55,
                 timeout=10.0,
                 no_drive_pick=False,
@@ -708,7 +712,7 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
                     "cx": float(marker_cx),
                     "cy": 240.0,
                     "dist_z": float(marker_dist),
-                    "marker_yaw": 0.0,
+                    "marker_yaw": float(marker_yaw),
                     "x_base": float(bx - rx),
                     "y_base": float(by - ry),
                     "range_src": "depth+pnp",
@@ -739,54 +743,80 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
             )
             client = FakeClient(next_state=nav_state, on_wait=on_wait)
 
+            clock_elapsed = [0.0]
             with mock.patch.object(tm.time, "monotonic", clock.monotonic), mock.patch.object(tm.time, "sleep", clock.sleep):
+                t0 = clock.t
                 ok = tm._deliver_to_basket(
-                    args_stub, gp_stub, gmb, rospy_stub, cv2, client, None,
+                    args_stub, gp_stub, gmb, rospy_stub, cv2, client, plan_srv,
                     FakeMoveBaseGoal, FakeGoalStatus, FakeMsg, FakeMsg, FakeMsg,
-                    "light", [], [], nav_ctx, None, cmd_pub, None, latest, latest_lock,
+                    "light", (points or []), (yaws or []), nav_ctx, None, cmd_pub, None, latest, latest_lock,
                     state, scan_time, tf_edges, tf_lock, {"K": None, "D": None},
                     reg, None, latest_ts=latest_ts,
                 )
-            return ok, drops, cmds, client, reg
+                clock_elapsed[0] = clock.t - t0
+            return ok, drops, cmds, client, reg, clock_elapsed[0]
+
+        # 0. Observe/compact arm defaults must share ID4=315 across pick and macro modules
+        self.assertEqual(gp.CARRY_POSES["compact"][4], 315)
+        self.assertEqual(gmb.POSE_OBSERVE_WRIST[4], 315)
+        self.assertEqual(gmb.POSE_UP_CAM_JOINTS[4], 315)
 
         # 1. Frozen 100s camera frames cannot authorize docking or release
-        ok1, drops1, _, _, _ = run_delivery(fresh_rgb=False, auto_refresh_rgb=False)
+        ok1, drops1, _, _, _, _ = run_delivery(fresh_rgb=False, auto_refresh_rgb=False)
         self.assertFalse(ok1)
         self.assertEqual(len(drops1), 0)
 
         # 2. Frozen camera frame beginning mid-dock aborts instead of keeping stale settled state
-        ok2, drops2, _, _, _ = run_delivery(fresh_rgb=True, auto_refresh_rgb=False, marker_dist=0.75)
+        ok2, drops2, _, _, _, _ = run_delivery(fresh_rgb=True, auto_refresh_rgb=False, marker_dist=0.75)
         self.assertFalse(ok2)
         self.assertEqual(len(drops2), 0)
 
         # 3. Front LiDAR obstacle cannot trigger an early short drop
-        ok3, drops3, cmds3, _, _ = run_delivery(front_min=0.10, marker_dist=0.86)
+        ok3, drops3, cmds3, _, _, _ = run_delivery(front_min=0.10, marker_dist=0.86)
         self.assertFalse(ok3)
         self.assertEqual(len(drops3), 0)
         self.assertEqual([vx for vx, _ in cmds3 if vx > 0.0], [])
 
         # 4. Failed staging nav far from basket cannot drive forward visually
-        ok4, drops4, cmds4, _, _ = run_delivery(robot_xy=(0.0, 0.0), basket_xy=(2.0, 0.0), nav_state=FakeGoalStatus.ABORTED)
+        ok4, drops4, cmds4, _, _, _ = run_delivery(robot_xy=(0.0, 0.0), basket_xy=(2.0, 0.0), nav_state=FakeGoalStatus.ABORTED)
         self.assertFalse(ok4)
         self.assertEqual(len(drops4), 0)
         self.assertEqual([vx for vx, _ in cmds4 if vx > 0.0], [])
 
         # 5. Blocked reverse & blocked peek guards block unsafe wheel motion
-        ok5a, drops5a, cmds5a, _, _ = run_delivery(back_min=0.10, marker_dist=0.55)
+        ok5a, drops5a, cmds5a, _, _, _ = run_delivery(back_min=0.10, marker_dist=0.55)
         self.assertFalse(ok5a)
         self.assertEqual(len(drops5a), 0)
         self.assertEqual([vx for vx, _ in cmds5a if vx < 0.0], [])
 
-        ok5b, drops5b, cmds5b, _, _ = run_delivery(has_marker=False, all_min=0.10)
+        ok5b, drops5b, cmds5b, _, _, _ = run_delivery(has_marker=False, all_min=0.10)
         self.assertFalse(ok5b)
         self.assertEqual(len(drops5b), 0)
         self.assertEqual([wz for _, wz in cmds5b if abs(wz) > 0.0], [])
 
         # 6. Failed gripper release propagates False and skips blind reverse
-        ok6, drops6, cmds6, _, _ = run_delivery(drop_ok=False, marker_dist=0.75)
+        ok6, drops6, cmds6, _, _, _ = run_delivery(drop_ok=False, marker_dist=0.75)
         self.assertFalse(ok6)
         self.assertEqual(len(drops6), 1)
         self.assertEqual([vx for vx, _ in cmds6 if vx < 0.0], [])
+
+        # 6b. Excessive marker yaw at stop pose aborts cleanly (< 15s) instead of 45s deadlock
+        ok6b, drops6b, _, _, _, elapsed6b = run_delivery(
+            marker_dist=0.75, marker_cx=320.0, marker_yaw=math.radians(45.0),
+        )
+        self.assertFalse(ok6b)
+        self.assertEqual(len(drops6b), 0)
+        self.assertLess(elapsed6b, 15.0)
+
+        # 6c. /move_base/make_plan ServiceException/busy-state skips waypoint cleanly without crashing
+        def failing_plan(*_a, **_kw):
+            raise RuntimeError("move_base must be in an inactive state to make a plan for an external user")
+
+        ok6c, drops6c, _, _, _, _ = run_delivery(
+            has_marker=False, plan_srv=failing_plan, points=[(10, 10)], yaws=[0.0],
+        )
+        self.assertFalse(ok6c)
+        self.assertEqual(len(drops6c), 0)
 
         # 7. Moved basket mid-transit cancels stale goal via stop_if and replans to updated pose
         moved = [False]
@@ -850,7 +880,7 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
             nav_ctx = {"arena_mask": mask, "x0": -1.0, "y0": -1.0, "res": 0.05, "home_x": 0.0, "home_y": 0.0}
             args_stub = types.SimpleNamespace(
                 grip=gmb.GRIPPER_MIN, marker_size=0.10, basket_stop_dist=0.75, basket_front_stop=0.22,
-                basket_max_yaw_deg=20.0, basket_exclude_radius=0.55, timeout=10.0, no_drive_pick=False, drop_preset="basket",
+                basket_max_yaw_deg=35.0, basket_exclude_radius=0.55, timeout=10.0, no_drive_pick=False, drop_preset="basket",
             )
 
             def detect_moved(_bgr, *_a, **_kw):

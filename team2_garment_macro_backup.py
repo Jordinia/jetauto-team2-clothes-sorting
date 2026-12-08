@@ -51,8 +51,8 @@ J1_RIGHT = 150  # Light / White basket side
 J1_LEFT = 850   # Dark / Colored basket side
 
 POSE_UP_JOINTS = {2: 375, 3: 435, 4: 575, 5: 500}         # High & forward carry
-POSE_UP_CAM_JOINTS = {2: 700, 3: 15, 4: 290, 5: 500}      # Compact wide-view center (ID4=290)
-POSE_OBSERVE_WRIST = {2: 700, 3: 15, 4: 215, 5: 500}      # Downward wrist detection pose
+POSE_UP_CAM_JOINTS = {2: 700, 3: 15, 4: 315, 5: 500}      # Compact wide-view center (ID4=315)
+POSE_OBSERVE_WRIST = {2: 700, 3: 15, 4: 315, 5: 500}      # Default observe wrist detection pose (ID4=315)
 POSE_DOWN_JOINTS = {2: 173, 3: 307, 4: 395, 5: 500}       # Far floor pickup (x=0.320m, z=0.030m)
 POSE_BASKET_DROP_JOINTS = {2: 160, 3: 500, 4: 500, 5: 500}  # Max-forward drop (+30.4cm ahead)
 
@@ -69,8 +69,8 @@ HELP_BANNER = """
   VERIFIED MACROS & POSES:
     t            : TAKE & CARRY RIGHT (far pickup -> grip -> high -> J1=150)
     y            : DROP & RESET (center 500 -> max fwd +30.4cm -> open -> compact)
-    0 or h       : Observe wrist pose (J1=500, ID4=215, open)
-    o            : Compact wide-view pose (J1=500, ID4=290, open)
+    0 or h       : Observe wrist pose (J1=500, ID4=315, open)
+    o            : Compact wide-view pose (J1=500, ID4=315, open)
     b            : Recalibrate frozen wrist floor LAB (keep view empty)
     Ctrl+C       : Stop wheels cleanly and exit
 ====================================================================
@@ -135,7 +135,7 @@ def macro_drop_and_reset(rospy, joints_pub, grip_pulse=700, dur_s=2):
     if rospy.is_shutdown():
         return False
 
-    print("[MACRO DROP] Stage 4/4: Returning to compact wide-view center (ID4=290)...", flush=True)
+    print("[MACRO DROP] Stage 4/4: Returning to compact wide-view center (ID4=315)...", flush=True)
     gp.send_arm_pose(joints_pub, J1_CENTER, POSE_UP_CAM_JOINTS, GRIPPER_MIN, dur)
     rospy.sleep(dur + 0.30)
     print("[MACRO DROP] Complete.", flush=True)
@@ -167,8 +167,8 @@ def key_pressed_nonblock(settings, timeout=0.01):
 def self_check():
     # Assert exact pose alignment with team2_manual_arm_wasd.py
     assert POSE_UP_JOINTS == {2: 375, 3: 435, 4: 575, 5: 500}
-    assert POSE_UP_CAM_JOINTS == {2: 700, 3: 15, 4: 290, 5: 500}
-    assert POSE_OBSERVE_WRIST == {2: 700, 3: 15, 4: 215, 5: 500}
+    assert POSE_UP_CAM_JOINTS == {2: 700, 3: 15, 4: 315, 5: 500}
+    assert POSE_OBSERVE_WRIST == {2: 700, 3: 15, 4: 315, 5: 500}
     assert POSE_DOWN_JOINTS == {2: 173, 3: 307, 4: 395, 5: 500}
     assert POSE_BASKET_DROP_JOINTS == {2: 160, 3: 500, 4: 500, 5: 500}
     assert (J1_CENTER, J1_RIGHT, J1_LEFT) == (500, 150, 850)
@@ -461,10 +461,10 @@ class MacroBackupRunner:
                     termios.tcflush(sys.stdin, termios.TCIFLUSH)
                 elif k in ("0", "h"):
                     gp.send_arm_pose(self.joints_pub, J1_CENTER, POSE_OBSERVE_WRIST, GRIPPER_MIN, self.dur_s)
-                    print("[ARM] Observe pose (J1=500, ID4=215)\r\n", end="")
+                    print("[ARM] Observe pose (J1=500, ID4=315)\r\n", end="")
                 elif k == "o":
                     gp.send_arm_pose(self.joints_pub, J1_CENTER, POSE_UP_CAM_JOINTS, GRIPPER_MIN, self.dur_s)
-                    print("[ARM] Compact wide-view pose (J1=500, ID4=290)\r\n", end="")
+                    print("[ARM] Compact wide-view pose (J1=500, ID4=315)\r\n", end="")
                 elif k == "b":
                     lab = self.calibrate_wrist_floor()
                     print("[VISION] Recalibrated wrist floor LAB=%s\r\n" % lab, end="")
