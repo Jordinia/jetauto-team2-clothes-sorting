@@ -10,6 +10,13 @@ param(
     [switch]$WaitEnter,
     [switch]$ReturnAfterMap,
     [switch]$StopAfterPick,
+    [ValidateSet("basket", "home")]
+    [string]$DeliveryMode = "basket",
+    [double]$MarkerSize = 0.10,
+    [double]$BasketStopDist = 0.75,
+    [double]$BasketFrontStop = 0.22,
+    [double]$BasketMaxYawDeg = 20.0,
+    [double]$BasketExcludeRadius = 0.55,
     [ValidateSet("basket", "low", "full-horiz", "high-basket")]
     [string]$DropPreset = "basket",
     [int]$ExploreTimeout = 120,
@@ -130,6 +137,12 @@ if (-not $NoBrowser) { Start-BrowserWatcher }
 $missionFlags = @(
     "auto", $MapName,
     "--rosbridge",
+    "--delivery-mode", $DeliveryMode,
+    "--marker-size", $MarkerSize,
+    "--basket-stop-dist", $BasketStopDist,
+    "--basket-front-stop", $BasketFrontStop,
+    "--basket-max-yaw-deg", $BasketMaxYawDeg,
+    "--basket-exclude-radius", $BasketExcludeRadius,
     "--drop-preset", $DropPreset,
     "--explore-timeout", $ExploreTimeout
 )

@@ -122,6 +122,7 @@ BASKET_STOP_TOL_M = 0.05
 BASKET_STOP_TOL_X_PX = 28
 BASKET_FRONT_SCAN_STOP_M = 0.22
 BASKET_SETTLE_HITS = 3
+BASKET_MAX_YAW_RAD = math.radians(20.0)
 _ARUCO_CACHE = {}
 
 
@@ -437,6 +438,27 @@ def _camera_k_matrix(camera_k=None):
     return np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
 
 
+def is_valid_camera_k(camera_k, img_w=None, img_h=None):
+    """Return True if `camera_k` has finite positive focal lengths and valid principal point."""
+    if camera_k is None:
+        return False
+    try:
+        mat = _camera_k_matrix(camera_k)
+    except (TypeError, ValueError):
+        return False
+    if mat.shape != (3, 3) or not np.isfinite(mat).all():
+        return False
+    fx, fy = float(mat[0, 0]), float(mat[1, 1])
+    cx, cy = float(mat[0, 2]), float(mat[1, 2])
+    if fx <= 50.0 or fy <= 50.0 or cx <= 0.0 or cy <= 0.0 or abs(float(mat[2, 2]) - 1.0) > 1e-3:
+        return False
+    if img_w is not None and img_w > 0 and cx >= float(img_w):
+        return False
+    if img_h is not None and img_h > 0 and cy >= float(img_h):
+        return False
+    return True
+
+
 def detect_aruco_markers(
     bgr,
     depth_m=None,
@@ -446,8 +468,11 @@ def detect_aruco_markers(
     target_ids=(0, 1),
     dict_name=ARUCO_DICT_NAME,
 ):
-    """Detect raised ArUco markers in full RGB frame and fuse Orbbec depth with solvePnP range."""
+    """Detect raised ArUco markers in full RGB frame, cross-check depth vs PnP, and extract yaw."""
     if bgr is None or bgr.size == 0:
+        return []
+    h_img, w_img = bgr.shape[:2]
+    if camera_k is not None and not is_valid_camera_k(camera_k, w_img, h_img):
         return []
     adict, params, detector = _get_aruco_detector(dict_name)
     if adict is None:
@@ -462,6 +487,8 @@ def detect_aruco_markers(
         return []
 
     k_mat = _camera_k_matrix(camera_k)
+    if not is_valid_camera_k(k_mat, w_img, h_img):
+        return []
     d_vec = np.zeros((5, 1), dtype=np.float64) if dist_coeffs is None else np.asarray(dist_coeffs, dtype=np.float64).reshape((-1, 1))
     s = float(marker_size_m)
     hs = 0.5 * s
@@ -475,13 +502,9 @@ def detect_aruco_markers(
         if val is not None and val not in pnp_flags:
             pnp_flags.append(val)
 
-    h_img, w_img = bgr.shape[:2]
     z_aligned = None
-    if depth_m is not None and depth_m.size > 0:
-        if (w_img, h_img) == (640, 480):
-            z_aligned = cv2.remap(depth_m, _MAPS[0], _MAPS[1], cv2.INTER_NEAREST)
-        else:
-            z_aligned = cv2.resize(depth_m, (w_img, h_img), interpolation=cv2.INTER_NEAREST)
+    if depth_m is not None and depth_m.size > 0 and (w_img, h_img) == (640, 480) and depth_m.shape[:2] == (480, 640):
+        z_aligned = cv2.remap(depth_m, _MAPS[0], _MAPS[1], cv2.INTER_NEAREST)
 
     allow = None if target_ids is None else set(int(i) for i in target_ids)
     out = []
@@ -498,21 +521,31 @@ def detect_aruco_markers(
             continue
 
         pnp_z = None
+        best_rvec = None
+        marker_yaw = None
         img_pts = pts.astype(np.float64)
         for flag in pnp_flags:
             try:
-                ok, _rvec, tvec = cv2.solvePnP(obj_pts, img_pts, k_mat, d_vec, flags=flag)
+                ok, rvec, tvec = cv2.solvePnP(obj_pts, img_pts, k_mat, d_vec, flags=flag)
             except cv2.error:
-                ok, tvec = False, None
+                ok, rvec, tvec = False, None, None
             if ok and tvec is not None and np.isfinite(tvec).all():
                 tz = float(tvec.ravel()[2])
                 if 0.10 <= tz <= 6.0:
                     pnp_z = tz
+                    if rvec is not None and np.isfinite(rvec).all():
+                        best_rvec = rvec
+                        rot_m, _ = cv2.Rodrigues(rvec)
+                        if abs(float(rot_m[1, 1])) >= 0.65:
+                            n = rot_m[:, 2].copy()
+                            if float(n[2]) > 0.0:
+                                n = -n
+                            marker_yaw = math.atan2(float(n[0]), float(-n[2]))
                     break
 
         depth_z = None
         if z_aligned is not None:
-            inner = (0.80 * (pts - np.array([cx, cy], dtype=np.float32)) + np.array([cx, cy], dtype=np.float32))
+            inner = (0.70 * (pts - np.array([cx, cy], dtype=np.float32)) + np.array([cx, cy], dtype=np.float32))
             poly = np.round(inner).astype(np.int32)
             poly[:, 0] = np.clip(poly[:, 0], 0, w_img - 1)
             poly[:, 1] = np.clip(poly[:, 1], 0, h_img - 1)
@@ -525,12 +558,23 @@ def detect_aruco_markers(
                 if zv.size >= 12 and zv.size >= 0.20 * n_mask:
                     depth_z = float(np.median(zv))
 
-        if depth_z is not None:
-            dist_z = depth_z
-            range_src = "depth+pnp" if pnp_z is not None else "depth"
+        depth_mismatch = False
+        if depth_z is not None and pnp_z is not None:
+            tol_diff = max(0.15, 0.20 * min(depth_z, pnp_z))
+            if abs(depth_z - pnp_z) <= tol_diff:
+                dist_z = 0.5 * (depth_z + pnp_z)
+                range_src = "depth+pnp"
+            else:
+                # Reject background depth bleed across stick/card borders
+                dist_z = pnp_z
+                range_src = "pnp(dmis)"
+                depth_mismatch = True
         elif pnp_z is not None:
             dist_z = pnp_z
             range_src = "pnp"
+        elif depth_z is not None:
+            dist_z = depth_z
+            range_src = "depth"
         else:
             dist_z = (float(k_mat[0, 0]) * s) / max(1.0, side_px)
             range_src = "px"
@@ -549,6 +593,9 @@ def detect_aruco_markers(
             "pnp_z": pnp_z,
             "depth_z": depth_z,
             "range_src": range_src,
+            "depth_mismatch": depth_mismatch,
+            "rvec": (best_rvec.ravel().tolist() if best_rvec is not None else None),
+            "marker_yaw": marker_yaw,
             "x_base": float(ORB_X + dist_z),
             "y_base": float(-x_opt),
         })
@@ -579,12 +626,15 @@ def compute_basket_approach_cmd(
     img_cx=320.0,
     tol_x=BASKET_STOP_TOL_X_PX,
     tol_z=BASKET_STOP_TOL_M,
+    marker_yaw=None,
+    max_yaw_rad=BASKET_MAX_YAW_RAD,
 ):
-    """Compute stiction-aware `(vx, wz, settled)` to center ArUco basket at `stop_dist_m`."""
+    """Compute stiction-aware `(vx, wz, settled)` verifying image center, range, and yaw."""
     err_x = float(img_cx - cx)
     err_z = float(dist_z - stop_dist_m)
+    yaw_ok = marker_yaw is None or abs(float(marker_yaw)) <= float(max_yaw_rad)
     if abs(err_x) <= tol_x and abs(err_z) <= tol_z:
-        return 0.0, 0.0, True
+        return 0.0, 0.0, bool(yaw_ok)
 
     wz = math.copysign(max(0.18, min(0.38, 0.0022 * abs(err_x))), err_x) if abs(err_x) > tol_x else 0.0
     if abs(err_x) > 75.0:
@@ -713,11 +763,13 @@ def self_check():
             mk0 = cv2.aruco.drawMarker(adict, 0, 80)
         aruco_scene[140:220, 280:360] = cv2.cvtColor(mk0, cv2.COLOR_GRAY2BGR)
         d_aruco = np.zeros((480, 640), dtype=np.float32)
-        d_aruco[140:220, 280:360] = 0.85
+        d_aruco[140:220, 280:360] = 0.70
         found_ar = detect_aruco_markers(aruco_scene, d_aruco, marker_size_m=0.10)
         assert len(found_ar) == 1 and found_ar[0]["id"] == 0 and found_ar[0]["color"] == "light", found_ar
-        assert abs(found_ar[0]["dist_z"] - 0.85) < 0.02, found_ar
+        assert 0.65 <= found_ar[0]["dist_z"] <= 0.75 and not found_ar[0]["depth_mismatch"], found_ar
+        assert detect_aruco_markers(aruco_scene, d_aruco, camera_k=np.zeros((3, 3)), marker_size_m=0.10) == []
         assert compute_basket_approach_cmd(320.0, 0.75) == (0.0, 0.0, True)
+        assert compute_basket_approach_cmd(320.0, 0.75, marker_yaw=math.radians(30.0)) == (0.0, 0.0, False)
         b_vx, b_wz, b_set = compute_basket_approach_cmd(260.0, 1.10)
         assert (not b_set) and b_vx >= 0.06 and b_wz >= 0.18, (b_vx, b_wz, b_set)
 
@@ -950,9 +1002,11 @@ def main():
     state = {"foreign": None, "near": 0, "scan_blocked": False, "scan_ts": 0.0, "cam_k": None, "cam_d": None}
 
     def cam_info_cb(msg):
-        if state["cam_k"] is None and len(msg.K) == 9:
-            state["cam_k"] = np.array(msg.K, dtype=np.float64).reshape((3, 3))
-            state["cam_d"] = np.array(msg.D, dtype=np.float64).reshape((-1, 1)) if len(msg.D) else None
+        if len(msg.K) == 9:
+            k_arr = np.array(msg.K, dtype=np.float64).reshape((3, 3))
+            if is_valid_camera_k(k_arr, msg.width, msg.height):
+                state["cam_k"] = k_arr
+                state["cam_d"] = np.array(msg.D, dtype=np.float64).reshape((-1, 1)) if len(msg.D) else None
 
     rospy.Subscriber(ORB_CAM_INFO, CameraInfo, cam_info_cb, queue_size=1)
 

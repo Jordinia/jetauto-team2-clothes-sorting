@@ -6,7 +6,9 @@ import math
 import pathlib
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -384,7 +386,7 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
         draw_mk(scene, 7, 280, 50, 60)    # Non-basket ID 7 (must be ignored)
 
         depth = np.zeros((480, 640), dtype=np.float32)
-        depth[140:220, 120:200] = 1.15    # Valid Orbbec depth >= 0.68 m for ID 0
+        depth[140:220, 120:200] = 0.70    # Matches PnP range (~0.68 m for 80 px of 0.10 m marker)
         # Leave ID 1 depth at 0.0 so solvePnP fallback drives range
 
         dets = gp.detect_aruco_markers(scene, depth_m=depth, marker_size_m=0.10, target_ids=(0, 1))
@@ -392,13 +394,46 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
         self.assertEqual(set(by_id.keys()), {0, 1})
         self.assertEqual(by_id[0]["color"], "light")
         self.assertEqual(by_id[1]["color"], "dark")
-        self.assertAlmostEqual(by_id[0]["dist_z"], 1.15, places=2)
+        self.assertLess(abs(by_id[0]["dist_z"] - 0.69), 0.04)
         self.assertEqual(by_id[0]["range_src"], "depth+pnp")
+        self.assertFalse(by_id[0]["depth_mismatch"])
         self.assertIsNone(by_id[1]["depth_z"])
         self.assertIsNotNone(by_id[1]["pnp_z"])
         self.assertEqual(by_id[1]["range_src"], "pnp")
         vis = gp.draw_aruco_markers(scene.copy(), dets)
         self.assertEqual(vis.shape, scene.shape)
+
+        # Depth/PnP mismatch (> max(0.15, 20%)) falls back to solvePnP with depth_mismatch=True
+        depth_bad = np.full((480, 640), 2.0, dtype=np.float32)
+        dets_bad = gp.detect_aruco_markers(scene, depth_m=depth_bad, marker_size_m=0.10, target_ids=(0,))
+        self.assertEqual(len(dets_bad), 1)
+        self.assertTrue(dets_bad[0]["depth_mismatch"])
+        self.assertIn("dmis", dets_bad[0]["range_src"])
+        self.assertLess(dets_bad[0]["dist_z"], 0.85)
+
+        # Zero / uncalibrated camera intrinsics must refuse ArUco pose estimation cleanly
+        self.assertEqual(
+            gp.detect_aruco_markers(scene, depth_m=depth, camera_k=np.zeros((3, 3), dtype=np.float64)),
+            [],
+        )
+
+        # Oblique (>20 deg yaw) perspective-warped marker reports large marker_yaw and blocks settle
+        sq = np.full((240, 240), 235, dtype=np.uint8)
+        draw_mk_gray = cv2.aruco.generateImageMarker(adict, 0, 160) if hasattr(cv2.aruco, "generateImageMarker") else cv2.aruco.drawMarker(adict, 0, 160)
+        sq[40:200, 40:200] = draw_mk_gray
+        src_pts = np.float32([[40, 40], [200, 40], [200, 200], [40, 200]])
+        dst_pts = np.float32([[240, 130], [345, 145], [345, 245], [240, 260]])
+        H = cv2.getPerspectiveTransform(src_pts, dst_pts)
+        skew = cv2.warpPerspective(sq, H, (640, 480), borderValue=200)
+        skew_bgr = cv2.cvtColor(skew, cv2.COLOR_GRAY2BGR)
+        dets_skew = gp.detect_aruco_markers(skew_bgr, marker_size_m=0.10, target_ids=(0,))
+        self.assertEqual(len(dets_skew), 1)
+        self.assertIsNotNone(dets_skew[0]["marker_yaw"])
+        self.assertGreater(abs(dets_skew[0]["marker_yaw"]), math.radians(20.0))
+        _, _, settled_skew = gp.compute_basket_approach_cmd(
+            dets_skew[0]["cx"], 0.75, marker_yaw=dets_skew[0]["marker_yaw"],
+        )
+        self.assertFalse(settled_skew)
 
     def test_color_carry_side_and_basket_approach_cmd(self):
         self.assertEqual(gp.resolve_carry_j1(sort_color="light"), gp.J1_LEFT)
@@ -407,6 +442,12 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
         self.assertIsNone(gp.resolve_carry_j1(sort_color="light", keep_center=True))
 
         self.assertEqual(gp.compute_basket_approach_cmd(320.0, 0.75), (0.0, 0.0, True))
+        self.assertEqual(
+            gp.compute_basket_approach_cmd(320.0, 0.75, marker_yaw=math.radians(10.0)),
+            (0.0, 0.0, True),
+        )
+        _, _, set_oblique = gp.compute_basket_approach_cmd(320.0, 0.75, marker_yaw=math.radians(30.0))
+        self.assertFalse(set_oblique)
         # Large lateral offset (>75 px): turn in place with vx=0 before moving forward
         vx_turn, wz_turn, set_turn = gp.compute_basket_approach_cmd(200.0, 1.30)
         self.assertFalse(set_turn)
@@ -456,14 +497,32 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
         self.assertGreater(stg_wall[1], 0.15)
         self.assertLess(stg_wall[2], 0.0)
 
-        # Basket moved > max_jump_m replaces old pose cleanly after 3 consistent observations
+        # Fully blocked arena mask must return None instead of fabricating an unreachable staging pose
+        blocked_mask = np.zeros((50, 50), dtype=np.uint8)
+        self.assertIsNone(reg_mid.compute_staging_pose(0, blocked_mask, 0.0, 0.0, 0.05, 0.10, 0.50, staging_dist=0.80))
+
+        # Repeated identical timestamp or frame_token must be deduplicated, and old pending expires
+        reg_dedup = tm.BasketRegistry(confirm_hits=3, max_jump_m=0.45, pending_timeout_s=2.0)
+        for _ in range(5):
+            chg_d, _ = reg_dedup.update_from_detections(det0, 0.0, 0.0, 0.0, now_ts=1.0, frame_token="tokA")
+            self.assertFalse(chg_d)
+        self.assertIsNone(reg_dedup.get(0))
+        reg_dedup.update_from_detections(det0, 0.0, 0.0, 0.0, now_ts=5.0, frame_token="tokB")
+        chg_exp, _ = reg_dedup.update_from_detections(det0, 0.0, 0.0, 0.0, now_ts=5.5, frame_token="tokC")
+        self.assertFalse(chg_exp)
+        chg_ok, _ = reg_dedup.update_from_detections(det0, 0.0, 0.0, 0.0, now_ts=6.0, frame_token="tokD")
+        self.assertTrue(chg_ok)
+
+        # Basket moved > max_jump_m replaces old pose cleanly after 3 distinct observations
+        rev_before = reg.revision(0)
         det0_moved = [{"id": 0, "color": "light", "x_base": 1.00, "y_base": 0.80}]
-        for _ in range(2):
-            chg_m, evs_m = reg.update_from_detections(det0_moved, 0.50, 0.50, 0.0, now_ts=20.0)
+        for i in range(2):
+            chg_m, evs_m = reg.update_from_detections(det0_moved, 0.50, 0.50, 0.0, now_ts=20.0 + i)
             self.assertFalse(chg_m)
-        chg_m, evs_m = reg.update_from_detections(det0_moved, 0.50, 0.50, 0.0, now_ts=21.0)
+        chg_m, evs_m = reg.update_from_detections(det0_moved, 0.50, 0.50, 0.0, now_ts=22.0)
         self.assertTrue(chg_m)
         self.assertIn("moved", evs_m[0])
+        self.assertGreater(reg.revision(0), rev_before)
         self.assertAlmostEqual(reg.get(0)["x"], 1.50, places=2)
         self.assertAlmostEqual(reg.get(0)["y"], 1.30, places=2)
 
@@ -478,9 +537,365 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
             self.assertAlmostEqual(parsed.marker_size, 0.10)
             self.assertAlmostEqual(parsed.basket_stop_dist, 0.75)
             self.assertAlmostEqual(parsed.basket_front_stop, 0.22)
-            self.assertAlmostEqual(parsed.basket_exclude_radius, 0.45)
+            self.assertAlmostEqual(parsed.basket_max_yaw_deg, 20.0)
+            self.assertAlmostEqual(parsed.basket_exclude_radius, 0.55)
         finally:
             sys.argv = old_argv
+
+    def test_audit_p1_safety_guards(self):
+        import threading
+
+        class FakeClock:
+            def __init__(self, start=100.0, on_step=None):
+                self.t = float(start)
+                self.on_step = on_step
+
+            def monotonic(self):
+                return self.t
+
+            def sleep(self, dt):
+                self.t += max(float(dt), 0.01)
+                if self.on_step is not None:
+                    self.on_step(self.t)
+
+        class FakeStamp:
+            def __init__(self, sec=0.0):
+                self.sec = float(sec)
+                self.nsecs = int((float(sec) % 1.0) * 1e9)
+
+            def to_sec(self):
+                return self.sec
+
+        class FakeMsg:
+            def __init__(self, stamp=100.0):
+                self.header = types.SimpleNamespace(stamp=FakeStamp(stamp), frame_id="map")
+                self.pose = types.SimpleNamespace(
+                    position=types.SimpleNamespace(x=0.0, y=0.0, z=0.0),
+                    orientation=types.SimpleNamespace(x=0.0, y=0.0, z=0.0, w=1.0),
+                )
+                self.linear = types.SimpleNamespace(x=0.0, y=0.0, z=0.0)
+                self.angular = types.SimpleNamespace(x=0.0, y=0.0, z=0.0)
+
+        class FakeMoveBaseGoal:
+            def __init__(self):
+                self.target_pose = FakeMsg()
+
+        class FakeGoalStatus:
+            SUCCEEDED = 3
+            ABORTED = 4
+
+        class FakeClient:
+            def __init__(self, next_state=FakeGoalStatus.SUCCEEDED, on_wait=None):
+                self.next_state = next_state
+                self.on_wait = on_wait
+                self.goals = []
+                self.cancelled = 0
+                self.wait_idx = 0
+
+            def send_goal(self, goal):
+                self.goals.append(goal)
+                self.wait_idx = 0
+
+            def wait_for_result(self, _dur=None):
+                self.wait_idx += 1
+                if self.on_wait is not None:
+                    return self.on_wait(self, self.wait_idx)
+                return True
+
+            def cancel_goal(self):
+                self.cancelled += 1
+
+            def cancel_all_goals(self):
+                self.cancelled += 1
+
+            def get_state(self):
+                return self.next_state
+
+        def run_delivery(
+            *,
+            robot_xy=(0.4, 0.0),
+            basket_xy=(1.2, 0.0),
+            front_min=1.0,
+            back_min=1.0,
+            all_min=1.0,
+            nav_state=FakeGoalStatus.SUCCEEDED,
+            on_wait=None,
+            fresh_rgb=True,
+            auto_refresh_rgb=True,
+            marker_dist=0.75,
+            marker_cx=320.0,
+            has_marker=True,
+            drop_ok=True,
+            confirm_hits=1,
+            on_tick_step=None,
+        ):
+            scan_time = [100.0]
+            seq = [0]
+            cmds = []
+            drops = []
+            latest_lock = threading.Lock()
+            tf_lock = threading.Lock()
+            tf_edges = {
+                ("map", "base_footprint"): (
+                    float(robot_xy[0]), float(robot_xy[1]), 0.0, 0.0, 0.0, 0.0, 1.0,
+                ),
+            }
+            rgb_msg = FakeMsg(stamp=100.0 if fresh_rgb else 0.0)
+            latest = {gp.ORB_RGB: rgb_msg}
+            latest_ts = {
+                gp.ORB_RGB: 100.0 if fresh_rgb else 0.0,
+                gp.ORB_DEPTH: 100.0 if fresh_rgb else 0.0,
+            }
+            state = {
+                "front_min_m": front_min,
+                "back_min_m": back_min,
+                "all_min_m": all_min,
+            }
+
+            def step_cb(now_t):
+                scan_time[0] = now_t
+                if auto_refresh_rgb:
+                    seq[0] += 1
+                    latest[gp.ORB_RGB] = FakeMsg(stamp=now_t + seq[0] * 1e-4)
+                    latest_ts[gp.ORB_RGB] = now_t
+                    latest_ts[gp.ORB_DEPTH] = now_t
+                if on_tick_step is not None:
+                    on_tick_step(now_t, latest, latest_ts, tf_edges, scan_time)
+
+            clock = FakeClock(start=100.0, on_step=step_cb)
+            rospy_stub = types.SimpleNamespace(
+                is_shutdown=lambda: False,
+                Duration=lambda x: float(x),
+                Time=types.SimpleNamespace(now=lambda: FakeStamp(clock.t)),
+            )
+            cmd_pub = types.SimpleNamespace(publish=lambda tw: cmds.append((tw.linear.x, tw.angular.z)))
+            reg = tm.BasketRegistry(confirm_hits=confirm_hits, max_jump_m=0.45)
+            reg.update_from_detections(
+                [{"id": 0, "color": "light", "x_base": basket_xy[0] - robot_xy[0], "y_base": basket_xy[1] - robot_xy[1]}],
+                robot_xy[0], robot_xy[1], 0.0, now_ts=99.0, frame_token="init",
+            )
+            mask = np.ones((80, 80), dtype=np.uint8)
+            nav_ctx = {"arena_mask": mask, "x0": -1.0, "y0": -1.0, "res": 0.05, "home_x": 0.0, "home_y": 0.0}
+            args_stub = types.SimpleNamespace(
+                grip=gmb.GRIPPER_MIN,
+                marker_size=0.10,
+                basket_stop_dist=0.75,
+                basket_front_stop=0.22,
+                basket_max_yaw_deg=20.0,
+                basket_exclude_radius=0.55,
+                timeout=10.0,
+                no_drive_pick=False,
+                drop_preset="basket",
+            )
+
+            def fake_detect(_bgr, *_a, **_kw):
+                if not has_marker:
+                    return []
+                bx, by = basket_xy
+                rx, ry, _ = tf_edges[("map", "base_footprint")][:3]
+                return [{
+                    "id": 0,
+                    "color": "light",
+                    "cx": float(marker_cx),
+                    "cy": 240.0,
+                    "dist_z": float(marker_dist),
+                    "marker_yaw": 0.0,
+                    "x_base": float(bx - rx),
+                    "y_base": float(by - ry),
+                    "range_src": "depth+pnp",
+                }]
+
+            def fake_drop(*_a, **_kw):
+                drops.append(True)
+                return bool(drop_ok)
+
+            gp_stub = types.SimpleNamespace(
+                BASKET_ID_MAP=gp.BASKET_ID_MAP,
+                GRIPPER_MIN=gp.GRIPPER_MIN,
+                GRIPPER_MAX=gp.GRIPPER_MAX,
+                BASKET_SETTLE_HITS=gp.BASKET_SETTLE_HITS,
+                DROP_POSES=gp.DROP_POSES,
+                ORB_RGB=gp.ORB_RGB,
+                ORB_DEPTH=gp.ORB_DEPTH,
+                WRIST=gp.WRIST,
+                clamp=gp.clamp,
+                ros_image_to_bgr=lambda _m: np.zeros((480, 640, 3), dtype=np.uint8),
+                ros_depth_to_m=lambda _m: None,
+                detect_aruco_markers=fake_detect,
+                draw=gp.draw,
+                draw_aruco_markers=gp.draw_aruco_markers,
+                compute_basket_approach_cmd=gp.compute_basket_approach_cmd,
+                execute_drop_sequence=fake_drop,
+                send_arm_pose=lambda *_a, **_kw: None,
+            )
+            client = FakeClient(next_state=nav_state, on_wait=on_wait)
+
+            with mock.patch.object(tm.time, "monotonic", clock.monotonic), mock.patch.object(tm.time, "sleep", clock.sleep):
+                ok = tm._deliver_to_basket(
+                    args_stub, gp_stub, gmb, rospy_stub, cv2, client, None,
+                    FakeMoveBaseGoal, FakeGoalStatus, FakeMsg, FakeMsg, FakeMsg,
+                    "light", [], [], nav_ctx, None, cmd_pub, None, latest, latest_lock,
+                    state, scan_time, tf_edges, tf_lock, {"K": None, "D": None},
+                    reg, None, latest_ts=latest_ts,
+                )
+            return ok, drops, cmds, client, reg
+
+        # 1. Frozen 100s camera frames cannot authorize docking or release
+        ok1, drops1, _, _, _ = run_delivery(fresh_rgb=False, auto_refresh_rgb=False)
+        self.assertFalse(ok1)
+        self.assertEqual(len(drops1), 0)
+
+        # 2. Frozen camera frame beginning mid-dock aborts instead of keeping stale settled state
+        ok2, drops2, _, _, _ = run_delivery(fresh_rgb=True, auto_refresh_rgb=False, marker_dist=0.75)
+        self.assertFalse(ok2)
+        self.assertEqual(len(drops2), 0)
+
+        # 3. Front LiDAR obstacle cannot trigger an early short drop
+        ok3, drops3, cmds3, _, _ = run_delivery(front_min=0.10, marker_dist=0.86)
+        self.assertFalse(ok3)
+        self.assertEqual(len(drops3), 0)
+        self.assertEqual([vx for vx, _ in cmds3 if vx > 0.0], [])
+
+        # 4. Failed staging nav far from basket cannot drive forward visually
+        ok4, drops4, cmds4, _, _ = run_delivery(robot_xy=(0.0, 0.0), basket_xy=(2.0, 0.0), nav_state=FakeGoalStatus.ABORTED)
+        self.assertFalse(ok4)
+        self.assertEqual(len(drops4), 0)
+        self.assertEqual([vx for vx, _ in cmds4 if vx > 0.0], [])
+
+        # 5. Blocked reverse & blocked peek guards block unsafe wheel motion
+        ok5a, drops5a, cmds5a, _, _ = run_delivery(back_min=0.10, marker_dist=0.55)
+        self.assertFalse(ok5a)
+        self.assertEqual(len(drops5a), 0)
+        self.assertEqual([vx for vx, _ in cmds5a if vx < 0.0], [])
+
+        ok5b, drops5b, cmds5b, _, _ = run_delivery(has_marker=False, all_min=0.10)
+        self.assertFalse(ok5b)
+        self.assertEqual(len(drops5b), 0)
+        self.assertEqual([wz for _, wz in cmds5b if abs(wz) > 0.0], [])
+
+        # 6. Failed gripper release propagates False and skips blind reverse
+        ok6, drops6, cmds6, _, _ = run_delivery(drop_ok=False, marker_dist=0.75)
+        self.assertFalse(ok6)
+        self.assertEqual(len(drops6), 1)
+        self.assertEqual([vx for vx, _ in cmds6 if vx < 0.0], [])
+
+        # 7. Moved basket mid-transit cancels stale goal via stop_if and replans to updated pose
+        moved = [False]
+
+        def on_wait_moved(client_obj, wait_idx):
+            g = client_obj.goals[-1].target_pose.pose.position
+            if not moved[0] and abs(g.y - 0.0) < 0.1 and wait_idx == 1:
+                moved[0] = True
+                return False
+            return True
+
+        def tick_moved(_t, _latest, _lts, tf_edges, _st):
+            if moved[0]:
+                # Simulate basket physically moved to (2.0, 0.8) while moving robot onto second staging (1.2, 0.8)
+                pass
+
+        # Use basket_xy update via detect + on_wait callback on FakeClient
+        step_state = {"basket": [2.0, 0.0], "nav_round": 0}
+
+        def custom_wait(client_obj, wait_idx):
+            g = client_obj.goals[-1].target_pose.pose.position
+            if step_state["nav_round"] == 0 and wait_idx == 1:
+                step_state["nav_round"] = 1
+                step_state["basket"] = [2.0, 0.8]
+                return False
+            if g.y > 0.5:
+                return True
+            return True
+
+        def run_moved_case():
+            scan_time = [100.0]
+            seq = [0]
+            drops = []
+            cmds = []
+            latest_lock = threading.Lock()
+            tf_lock = threading.Lock()
+            tf_edges = {("map", "base_footprint"): (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)}
+            latest = {gp.ORB_RGB: FakeMsg(stamp=100.0)}
+            latest_ts = {gp.ORB_RGB: 100.0, gp.ORB_DEPTH: 100.0}
+            state = {"front_min_m": 1.0, "back_min_m": 1.0, "all_min_m": 1.0}
+
+            def step_cb(now_t):
+                scan_time[0] = now_t
+                seq[0] += 1
+                latest[gp.ORB_RGB] = FakeMsg(stamp=now_t + seq[0] * 1e-4)
+                latest_ts[gp.ORB_RGB] = now_t
+                latest_ts[gp.ORB_DEPTH] = now_t
+
+            clock = FakeClock(start=100.0, on_step=step_cb)
+            rospy_stub = types.SimpleNamespace(
+                is_shutdown=lambda: False,
+                Duration=lambda x: (clock.sleep(0.02), float(x))[1],
+                Time=types.SimpleNamespace(now=lambda: FakeStamp(clock.t)),
+            )
+            reg = tm.BasketRegistry(confirm_hits=1, max_jump_m=0.45)
+            reg.update_from_detections(
+                [{"id": 0, "color": "light", "x_base": 2.0, "y_base": 0.0}],
+                0.0, 0.0, 0.0, now_ts=99.0, frame_token="init",
+            )
+            mask = np.ones((80, 80), dtype=np.uint8)
+            nav_ctx = {"arena_mask": mask, "x0": -1.0, "y0": -1.0, "res": 0.05, "home_x": 0.0, "home_y": 0.0}
+            args_stub = types.SimpleNamespace(
+                grip=gmb.GRIPPER_MIN, marker_size=0.10, basket_stop_dist=0.75, basket_front_stop=0.22,
+                basket_max_yaw_deg=20.0, basket_exclude_radius=0.55, timeout=10.0, no_drive_pick=False, drop_preset="basket",
+            )
+
+            def detect_moved(_bgr, *_a, **_kw):
+                seq[0] += 1
+                bx, by = step_state["basket"]
+                rx, ry, _ = tf_edges[("map", "base_footprint")][:3]
+                return [{
+                    "id": 0, "color": "light", "cx": 320.0, "cy": 240.0,
+                    "dist_z": 0.75, "marker_yaw": 0.0,
+                    "x_base": bx - rx, "y_base": by - ry, "range_src": "depth+pnp",
+                }]
+
+            class RetargetClient(FakeClient):
+                def wait_for_result(self, dur=None):
+                    self.wait_idx += 1
+                    g = self.goals[-1].target_pose.pose.position
+                    if step_state["nav_round"] == 0 and self.wait_idx == 1:
+                        step_state["nav_round"] = 1
+                        step_state["basket"] = [2.0, 0.8]
+                        return False
+                    if step_state["nav_round"] >= 1 and g.y > 0.5:
+                        tf_edges[("map", "base_footprint")] = (g.x, g.y, 0.0, 0.0, 0.0, 0.0, 1.0)
+                        return True
+                    return True
+
+            client = RetargetClient(next_state=FakeGoalStatus.SUCCEEDED)
+            gp_stub = types.SimpleNamespace(
+                BASKET_ID_MAP=gp.BASKET_ID_MAP, GRIPPER_MIN=gp.GRIPPER_MIN, GRIPPER_MAX=gp.GRIPPER_MAX,
+                BASKET_SETTLE_HITS=gp.BASKET_SETTLE_HITS, DROP_POSES=gp.DROP_POSES,
+                ORB_RGB=gp.ORB_RGB, ORB_DEPTH=gp.ORB_DEPTH, WRIST=gp.WRIST,
+                clamp=gp.clamp, ros_image_to_bgr=lambda _m: np.zeros((480, 640, 3), dtype=np.uint8),
+                ros_depth_to_m=lambda _m: None, detect_aruco_markers=detect_moved,
+                draw=gp.draw, draw_aruco_markers=gp.draw_aruco_markers,
+                compute_basket_approach_cmd=gp.compute_basket_approach_cmd,
+                execute_drop_sequence=lambda *_a, **_kw: (drops.append(True), True)[1],
+                send_arm_pose=lambda *_a, **_kw: None,
+            )
+            cmd_pub = types.SimpleNamespace(publish=lambda tw: cmds.append((tw.linear.x, tw.angular.z)))
+            with mock.patch.object(tm.time, "monotonic", clock.monotonic), mock.patch.object(tm.time, "sleep", clock.sleep):
+                ok_mv = tm._deliver_to_basket(
+                    args_stub, gp_stub, gmb, rospy_stub, cv2, client, None,
+                    FakeMoveBaseGoal, FakeGoalStatus, FakeMsg, FakeMsg, FakeMsg,
+                    "light", [], [], nav_ctx, None, cmd_pub, None, latest, latest_lock,
+                    state, scan_time, tf_edges, tf_lock, {"K": None, "D": None},
+                    reg, None, latest_ts=latest_ts,
+                )
+            return ok_mv, drops, client, reg
+
+        ok7, drops7, client7, reg7 = run_moved_case()
+        self.assertTrue(ok7)
+        self.assertEqual(len(drops7), 1)
+        self.assertGreaterEqual(len(client7.goals), 2)
+        self.assertGreaterEqual(client7.cancelled, 1)
+        self.assertAlmostEqual(reg7.get(0)["y"], 0.8, places=2)
 
     def test_tf_math_and_launch_files(self):
         tm.self_check()
