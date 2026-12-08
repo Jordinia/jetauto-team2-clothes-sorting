@@ -756,10 +756,10 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
                 clock_elapsed[0] = clock.t - t0
             return ok, drops, cmds, client, reg, clock_elapsed[0]
 
-        # 0. Observe/compact arm defaults must share ID4=315 across pick and macro modules
-        self.assertEqual(gp.CARRY_POSES["compact"][4], 315)
-        self.assertEqual(gmb.POSE_OBSERVE_WRIST[4], 315)
-        self.assertEqual(gmb.POSE_UP_CAM_JOINTS[4], 315)
+        # 0. Restore calibrated compact (ID4=290) and observe wrist (ID4=215) defaults
+        self.assertEqual(gp.CARRY_POSES["compact"][4], 290)
+        self.assertEqual(gmb.POSE_OBSERVE_WRIST[4], 215)
+        self.assertEqual(gmb.POSE_UP_CAM_JOINTS[4], 290)
 
         # 1. Frozen 100s camera frames cannot authorize docking or release
         ok1, drops1, _, _, _, _ = run_delivery(fresh_rgb=False, auto_refresh_rgb=False)

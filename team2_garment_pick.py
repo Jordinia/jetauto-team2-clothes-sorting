@@ -56,7 +56,7 @@ DEFAULT_STOP_PIXELS = {
 
 CARRY_POSES = {
     "high": {2: 375, 3: 435, 4: 575, 5: 500},     # z=0.583m high & forward carry
-    "compact": {2: 700, 3: 15, 4: 315, 5: 500},   # Compact folded pose (wider ID4=315)
+    "compact": {2: 700, 3: 15, 4: 290, 5: 500},   # Compact folded pose (wider ID4=290)
 }
 
 DROP_POSES = {

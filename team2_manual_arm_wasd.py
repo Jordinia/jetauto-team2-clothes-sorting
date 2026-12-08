@@ -48,7 +48,7 @@ SERVO_MAX = 1000
 
 POSE_UP_JOINTS = {2: 375, 3: 435, 4: 575, 5: 500}           # High & forward carry (x=0.238m, z=0.583m)
 POSE_UP_MAX_JOINTS = {2: 420, 3: 470, 4: 530, 5: 500}       # Max vertical lift (x=0.157m, z=0.629m)
-POSE_UP_CAM_JOINTS = {2: 700, 3: 15, 4: 315, 5: 500}        # Compact camera-look pose (wider wrist view, ID4=315)
+POSE_UP_CAM_JOINTS = {2: 700, 3: 15, 4: 290, 5: 500}        # Compact camera-look pose (wider wrist view, ID4=290)
 
 POSE_DOWN_JOINTS = {2: 173, 3: 307, 4: 395, 5: 500}         # Stretched far-reach pickup (x=0.320m, z=0.030m, pitch=60)
 POSE_DOWN_MAX_FAR_JOINTS = {2: 133, 3: 322, 4: 482, 5: 500} # Max far-reach pickup (x=0.350m, z=0.025m, pitch=45)
