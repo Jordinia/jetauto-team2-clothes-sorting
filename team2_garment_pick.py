@@ -143,6 +143,25 @@ _MAPS = _depth_maps()
 
 
 # ---------------- vision (no ROS) ----------------
+# Optional YOLO gate: callable bgr -> [(x1, y1, x2, y2, conf), ...] from the one-class garment model.
+# When set, colour blobs only count inside garment boxes (baskets, cardboard, shadows are dropped);
+# colour, grasp point and depth checks stay as before. None = colour-only detection.
+GARMENT_DETECTOR = None
+YOLO_CONF = 0.4   # field knob: raise if false boxes appear, lower if garments flicker out
+YOLO_PAD = 12     # px: YOLO boxes are tight, keep the whole colour blob inside
+
+
+def _yolo_keep(bgr, keep):
+    if GARMENT_DETECTOR is None:
+        return keep
+    h, w = keep.shape
+    m = np.zeros((h, w), bool)
+    for x1, y1, x2, y2, conf in GARMENT_DETECTOR(bgr):
+        if conf >= YOLO_CONF:
+            m[max(0, int(y1) - YOLO_PAD):int(y2) + YOLO_PAD, max(0, int(x1) - YOLO_PAD):int(x2) + YOLO_PAD] = True
+    return keep & m
+
+
 def _candidates(bgr, floor_px_or_lab, keep):
     """Find non-floor blobs inside `keep` using a pixel mask or frozen LAB median."""
     lab = cv2.cvtColor(cv2.GaussianBlur(bgr, (5, 5), 0), cv2.COLOR_BGR2LAB).astype(np.float32)
@@ -293,7 +312,7 @@ def find_orbbec(bgr, depth_m=None, floor_lab=None, edge_margin=0, return_debug=F
     x0, y0, x1, y1 = ORB_ROBOT_BOX
     keep[y0:y1, x0:x1] = False
 
-    lab, cands = _candidates(bgr, floor_ref, keep)
+    lab, cands = _candidates(bgr, floor_ref, _yolo_keep(bgr, keep))
     best = None
     rejected = []
     for c in cands:
@@ -335,7 +354,7 @@ def find_wrist(bgr, floor_lab=None, min_y=WRIST_MIN_Y, lock_color=None):
         ring[int(0.4 * h):, int(0.92 * w):] = True
         floor_ref = ring
 
-    lab, cands = _candidates(bgr, floor_ref, np.ones((h, w), bool))
+    lab, cands = _candidates(bgr, floor_ref, _yolo_keep(bgr, np.ones((h, w), bool)))
     groups = {}
     for c in cands:
         x, y, bw, _, area = c[1]
@@ -659,6 +678,15 @@ def self_check():
         cv2.rectangle(img, (250, 250), (420, 380), color, -1)
         g = find_wrist(img)
         assert g and g["color"] == want and abs(g["cx"] - 335) < 3, g
+
+    # YOLO gate: a blob counts only inside a confident garment box
+    global GARMENT_DETECTOR
+    try:
+        for boxes, found in (([(250, 250, 420, 380, 0.9)], True), ([(0, 0, 100, 100, 0.9)], False), ([(250, 250, 420, 380, 0.1)], False)):
+            GARMENT_DETECTOR = lambda _bgr, b=boxes: b
+            assert (find_wrist(img) is not None) == found, boxes
+    finally:
+        GARMENT_DETECTOR = None
 
     glare = cv2.GaussianBlur(
         cv2.ellipse(floor.copy(), (320, 300), (60, 150), 0, 0, 360, (200, 200, 220), -1), (0, 0), 25
