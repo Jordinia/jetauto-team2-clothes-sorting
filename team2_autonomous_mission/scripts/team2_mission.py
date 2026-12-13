@@ -1997,6 +1997,7 @@ def parse_args():
     p.add_argument("--basket-max-yaw-deg", type=float, default=35.0, help="Max horizontal ArUco marker angle deg allowed before drop release (default: 35)")
     p.add_argument("--basket-exclude-radius", type=float, default=0.55, help="Floor patrol & garment exclusion radius m around detected baskets (default: 0.55)")
     p.add_argument("--continue-after-pick", action="store_true", help="Resume remaining patrol waypoints after grab (default on in auto)")
+    p.add_argument("--garment-engine", default="/home/jetauto/team2_ws/garment.engine", help="YOLO garment TensorRT engine; missing file or '' = colour-only detection")
     return p.parse_args()
 
 
@@ -2286,6 +2287,15 @@ def main():
         finish_flag.unlink()
 
     gp, gmb = _load_team2_modules()
+    if args.garment_engine and os.path.isfile(args.garment_engine):
+        gp.GARMENT_DETECTOR = gp.TrtGarmentDetector(args.garment_engine)
+        blank = np.zeros((480, 640, 3), np.uint8)
+        gp.GARMENT_DETECTOR(blank)  # first call pays CUDA warm-up
+        t_y = time.time()
+        gp.GARMENT_DETECTOR(blank)
+        print("[YOLO] garment gate ON: %s (%.0f ms/frame)" % (args.garment_engine, 1000 * (time.time() - t_y)), flush=True)
+    else:
+        print("[YOLO] garment gate OFF (no engine at %r): colour-only detection" % args.garment_engine, flush=True)
     child = None
     explore_proc = None
     client = None

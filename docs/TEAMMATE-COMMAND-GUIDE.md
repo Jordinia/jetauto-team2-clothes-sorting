@@ -51,6 +51,30 @@ git pull origin main
 
 ---
 
+## Step 3b (One Time): Build the YOLO Garment Engine on the Jetson
+
+The garment model is `models/garment_v2.onnx` (YOLOv5s, 1 class `garment`, 480x640 input). The Jetson must build its own TensorRT engine from it once. After that, `team2_mission.py` loads `/home/jetauto/team2_ws/garment.engine` automatically and only accepts colour blobs inside YOLO garment boxes.
+
+```powershell
+scp models/garment_v2.onnx jetauto@${IP}:/home/jetauto/team2_ws/
+ssh -t jetauto@$IP "/usr/src/tensorrt/bin/trtexec --onnx=/home/jetauto/team2_ws/garment_v2.onnx --saveEngine=/home/jetauto/team2_ws/garment.engine --fp16 --workspace=1024"
+```
+
+**Why:** The engine is GPU-specific, so it cannot be built on a laptop. The build takes about 5–15 min and must end with `&&&& PASSED`.
+
+Then deploy with `-Deploy` (Step 4). At mission start the terminal must print:
+
+```text
+[YOLO] garment gate ON: /home/jetauto/team2_ws/garment.engine (NN ms/frame)
+```
+
+- `OFF (no engine ...)`: the engine file is missing; detection is colour-only (old behaviour).
+- Crash on `import pycuda` / `import tensorrt`, or garments flicker out: fall back to colour-only by renaming the engine, then tell JC:
+  `ssh jetauto@$IP "mv ~/team2_ws/garment.engine ~/team2_ws/garment.engine.off"`
+- `YOLO_CONF = 0.4` in `team2_garment_pick.py`: raise it if non-garments get boxed, lower it if garments flicker out.
+
+---
+
 ## Step 4 (Fastest): Launch Everything with One Script (`run_lab_demo.ps1`)
 
 Keep the arena floor empty until **`[AUTO] Phase 3: Entering looping patrol`** appears in the terminal, then toss clothes into the arena.

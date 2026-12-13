@@ -162,6 +162,64 @@ def _yolo_keep(bgr, keep):
     return keep & m
 
 
+def _letterbox(bgr, hw):
+    """YOLOv5 letterbox to (H, W) (gray 114, centred) -> (1x3xHxW float32 RGB 0..1, scale, pad_x, pad_y)."""
+    h, w = bgr.shape[:2]
+    r = min(hw[0] / float(h), hw[1] / float(w))
+    nw, nh = int(round(w * r)), int(round(h * r))
+    dx, dy = (hw[1] - nw) // 2, (hw[0] - nh) // 2
+    img = np.full((hw[0], hw[1], 3), 114, np.uint8)
+    img[dy:dy + nh, dx:dx + nw] = bgr if (nw, nh) == (w, h) else cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    x = img[:, :, ::-1].transpose(2, 0, 1)[None].astype(np.float32) / 255.0
+    return np.ascontiguousarray(x), r, dx, dy
+
+
+def _decode_yolo(pred, r, dx, dy, conf=0.25, iou=0.45):
+    """Raw YOLOv5 rows (cx, cy, w, h, obj, cls) in letterbox px -> NMS'd [(x1, y1, x2, y2, score)] in image px."""
+    score = pred[:, 4] * pred[:, 5]
+    pred, score = pred[score >= conf], score[score >= conf]
+    if not len(pred):
+        return []
+    xywh = np.stack([(pred[:, 0] - pred[:, 2] / 2 - dx) / r, (pred[:, 1] - pred[:, 3] / 2 - dy) / r,
+                     pred[:, 2] / r, pred[:, 3] / r], 1)
+    keep = np.array(cv2.dnn.NMSBoxes(np.round(xywh).astype(int).tolist(), score.tolist(), conf, iou), int).reshape(-1)
+    return [(x, y, x + bw, y + bh, s) for (x, y, bw, bh), s in zip(xywh[keep].tolist(), score[keep].tolist())]
+
+
+class TrtGarmentDetector(object):
+    """TensorRT runner for the garment model; engine from `trtexec --onnx=garment_v2.onnx --saveEngine=garment.engine --fp16`."""
+
+    def __init__(self, engine_path):
+        import pycuda.driver as cuda
+        import tensorrt as trt
+        cuda.init()
+        self.cuda = cuda
+        self.ctx = cuda.Device(0).make_context()  # own context, pushed per call: safe from any thread
+        try:
+            self.runtime = trt.Runtime(trt.Logger(trt.Logger.WARNING))
+            with open(engine_path, "rb") as f:
+                self.engine = self.runtime.deserialize_cuda_engine(f.read())
+            assert self.engine is not None and self.engine.num_bindings == 2 and self.engine.binding_is_input(0), engine_path
+            self.context = self.engine.create_execution_context()
+            self.hw = tuple(int(v) for v in self.engine.get_binding_shape(0)[2:4])  # garment_v2.onnx: 480x640, no padding
+            self.host = [cuda.pagelocked_empty(trt.volume(self.engine.get_binding_shape(i)), np.float32) for i in range(2)]
+            self.dev = [cuda.mem_alloc(h.nbytes) for h in self.host]
+        finally:
+            self.ctx.pop()
+
+    def __call__(self, bgr):
+        x, r, dx, dy = _letterbox(bgr, self.hw)
+        np.copyto(self.host[0], x.ravel())
+        self.ctx.push()
+        try:
+            self.cuda.memcpy_htod(self.dev[0], self.host[0])
+            self.context.execute_v2([int(d) for d in self.dev])
+            self.cuda.memcpy_dtoh(self.host[1], self.dev[1])
+        finally:
+            self.ctx.pop()
+        return _decode_yolo(self.host[1].reshape(-1, 6), r, dx, dy)
+
+
 def _candidates(bgr, floor_px_or_lab, keep):
     """Find non-floor blobs inside `keep` using a pixel mask or frozen LAB median."""
     lab = cv2.cvtColor(cv2.GaussianBlur(bgr, (5, 5), 0), cv2.COLOR_BGR2LAB).astype(np.float32)
@@ -687,6 +745,11 @@ def self_check():
             assert (find_wrist(img) is not None) == found, boxes
     finally:
         GARMENT_DETECTOR = None
+    x, r, dx, dy = _letterbox(img, (640, 640))
+    assert x.shape == (1, 3, 640, 640) and (r, dx, dy) == (1.0, 0, 80)
+    rows = np.array([[100, 180, 40, 40, 0.9, 0.9], [102, 182, 40, 40, 0.8, 0.9], [300, 300, 40, 40, 0.1, 0.9]], np.float32)
+    dets = _decode_yolo(rows, r, dx, dy)  # overlap suppressed, low score dropped, pad removed
+    assert len(dets) == 1 and np.allclose(dets[0], (80, 80, 120, 120, 0.81), atol=1e-3), dets
 
     glare = cv2.GaussianBlur(
         cv2.ellipse(floor.copy(), (320, 300), (60, 150), 0, 0, 360, (200, 200, 220), -1), (0, 0), 25
