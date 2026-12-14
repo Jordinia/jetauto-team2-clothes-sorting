@@ -277,11 +277,54 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
             else:
                 sys.modules["hiwonder_servo_msgs.msg"] = prev_msg
 
-        self.assertEqual(len(published), 4)
+        self.assertEqual(len(published), 7)
         self.assertEqual(dict((sid, pos) for sid, pos, _ in published[0]), {1: 500, 2: 375, 3: 435, 4: 575, 5: 500, 10: 700})
         self.assertEqual(dict((sid, pos) for sid, pos, _ in published[1]), {1: 500, 2: 160, 3: 500, 4: 500, 5: 500, 10: 700})
         self.assertEqual(published[2], [(10, 200, 1)])
-        self.assertEqual(dict((sid, pos) for sid, pos, _ in published[3]), {1: 500, 2: 700, 3: 15, 4: 215, 5: 500, 10: 200})
+        self.assertEqual(published[3], [(5, 220, 1)])
+        self.assertEqual(published[4], [(5, 780, 1)])
+        self.assertEqual(published[5], [(5, 500, 1)])
+        self.assertEqual(dict((sid, pos) for sid, pos, _ in published[6]), {1: 500, 2: 700, 3: 15, 4: 215, 5: 500, 10: 200})
+
+    def test_stacked_pile_turn_gate_and_mecanum_align(self):
+        floor = np.full((480, 640, 3), (60, 85, 125), np.uint8)
+        frozen_lab = gp.compute_floor_lab(floor, gp.wrist_calibration_mask(480, 640))
+
+        # Stacked pile: smaller black sock sitting on top of larger white towel -> picks TOP (dark)
+        stacked = floor.copy()
+        cv2.rectangle(stacked, (160, 150), (490, 400), (235, 235, 235), -1)
+        cv2.rectangle(stacked, (265, 220), (390, 310), (15, 15, 15), -1)
+        g_top = gp.find_wrist(stacked, floor_lab=frozen_lab)
+        self.assertIsNotNone(g_top)
+        self.assertEqual(g_top["color"], "dark")
+
+        # Separate non-touching garments: still picks larger exposed garment (light)
+        separate = floor.copy()
+        cv2.rectangle(separate, (40, 180), (300, 420), (235, 235, 235), -1)
+        cv2.rectangle(separate, (420, 220), (520, 300), (15, 15, 15), -1)
+        g_sep = gp.find_wrist(separate, floor_lab=frozen_lab)
+        self.assertIsNotNone(g_sep)
+        self.assertEqual(g_sep["color"], "light")
+
+        # Turn-tolerant YOLO gate survives 1 missed Orbbec frame without resetting
+        tgate = tm.TemporalGarmentGate(orb_hits_req=2, wri_hits_req=2, max_dx=95.0, max_dy=60.0, miss_grace=1)
+        hit_orb = {"cx": 300.0, "cy": 360.0, "color": "light"}
+        self.assertFalse(tgate.update(hit_orb, None))
+        self.assertFalse(tgate.update(None, None))
+        self.assertTrue(tgate.update({"cx": 335.0, "cy": 365.0, "color": "light"}, None))
+        tgate.reset()
+        self.assertFalse(tgate.update(hit_orb, None))
+        self.assertFalse(tgate.update(None, None))
+        self.assertFalse(tgate.update(None, None))
+        self.assertFalse(tgate.update(hit_orb, None))  # 2 consecutive misses reset back to 1/2
+
+        # Mecanum centering & basket orbit alignment signs (REP-103: +y = left)
+        self.assertGreater(gp.compute_wrist_approach_mecanum_vy(55.0, 28), 0.0)
+        self.assertLess(gp.compute_wrist_approach_mecanum_vy(-55.0, 28), 0.0)
+        self.assertEqual(gp.compute_wrist_approach_mecanum_vy(100.0, 28), 0.0)
+        self.assertLess(gp.compute_basket_strafe_vy(math.radians(22.0)), 0.0)
+        self.assertGreater(gp.compute_basket_strafe_vy(-math.radians(22.0)), 0.0)
+        self.assertEqual(gp.compute_basket_strafe_vy(math.radians(5.0)), 0.0)
 
     def test_pullout_home_selection_wrist_gate_and_defaults(self):
         self.assertEqual(tm.choose_pullout_action(0.80, 0.25, 0.25, 0.0, 0.45), ("forward", 0.45))
@@ -785,6 +828,7 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
                 draw=gp.draw,
                 draw_aruco_markers=gp.draw_aruco_markers,
                 compute_basket_approach_cmd=gp.compute_basket_approach_cmd,
+                compute_basket_strafe_vy=gp.compute_basket_strafe_vy,
                 execute_drop_sequence=fake_drop,
                 send_arm_pose=lambda *_a, **_kw: None,
             )

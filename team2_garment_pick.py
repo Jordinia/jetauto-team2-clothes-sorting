@@ -474,6 +474,47 @@ def find_orbbec(bgr, depth_m=None, floor_lab=None, edge_margin=0, return_debug=F
     return (g, rejected) if return_debug else g
 
 
+def _select_top_garment_color(groups, h, w):
+    """Return `(color, group)` picking the top overlapping garment when light and dark are stacked."""
+    if len(groups) == 1:
+        return next(iter(groups.items()))
+    masks = {}
+    for col, grp in groups.items():
+        masks[col] = np.uint8(np.logical_or.reduce([c[0] for c in grp]))
+    cols = list(masks.keys())
+    k_touch = np.ones((9, 9), np.uint8)
+    k_rim = np.ones((3, 3), np.uint8)
+    touching = False
+    for i in range(len(cols)):
+        d_i = cv2.dilate(masks[cols[i]], k_touch) > 0
+        for j in range(i + 1, len(cols)):
+            if (d_i & (masks[cols[j]] > 0)).any():
+                touching = True
+                break
+        if touching:
+            break
+    if not touching:
+        return max(groups.items(), key=lambda kv: sum(c[1][4] for c in kv[1]))
+    best_col = None
+    best_score = -1.0
+    for col in cols:
+        m = masks[col] > 0
+        rim = (cv2.dilate(np.uint8(m), k_rim) > 0) & (~m)
+        rim_n = int(rim.sum())
+        if rim_n == 0:
+            ratio = 1.0
+        else:
+            other = np.zeros((h, w), dtype=bool)
+            for ocol in cols:
+                if ocol != col:
+                    other |= (cv2.dilate(masks[ocol], k_touch) > 0)
+            ratio = float((rim & other).sum()) / float(rim_n)
+        if ratio > best_score:
+            best_score = ratio
+            best_col = col
+    return best_col, groups[best_col]
+
+
 def find_wrist(bgr, floor_lab=None, min_y=WRIST_MIN_Y, lock_color=None):
     """Detect garment in wrist RGB view and return its thickest point; lock_color = colour already locked on."""
     h, w = bgr.shape[:2]
@@ -502,8 +543,8 @@ def find_wrist(bgr, floor_lab=None, min_y=WRIST_MIN_Y, lock_color=None):
         groups.setdefault(c[3], []).append(c)
     if not groups:
         return None
-    # The colour with the most pixels is the garment; zipper/seam gaps are closed so one garment = one blob.
-    color, group = max(groups.items(), key=lambda kv: sum(c[1][4] for c in kv[1]))
+    # Pick the top item when light/dark overlap in a pile; otherwise largest exposed area.
+    color, group = _select_top_garment_color(groups, h, w)
     m = np.uint8(np.logical_or.reduce([c[0] for c in group]))
     m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((GRASP_BRIDGE, GRASP_BRIDGE), np.uint8))
     n, labels, stats, _ = cv2.connectedComponentsWithStats(m)
@@ -533,6 +574,21 @@ def compute_wrist_approach_cmd(cx, cy, stop_x, stop_y, tol_x, tol_y):
     return vx, wz, False
 
 
+def compute_wrist_approach_mecanum_vy(err_x, tol_x):
+    """Compute gentle mecanum lateral strafe `vy` (m/s, +left) for small wrist offsets."""
+    ex = float(err_x)
+    if abs(ex) <= float(tol_x) or abs(ex) > 75.0:
+        return 0.0
+    return math.copysign(max(0.05, min(0.09, 0.0012 * abs(ex))), ex)
+
+
+def compute_basket_strafe_vy(marker_yaw, align_yaw_rad=math.radians(12.0)):
+    """Compute mecanum orbit strafe `vy` (m/s, +left per REP-103) to square robot facing ArUco normal."""
+    if marker_yaw is None or abs(float(marker_yaw)) <= float(align_yaw_rad):
+        return 0.0
+    return -math.copysign(max(0.05, min(0.09, 0.14 * abs(float(marker_yaw)))), float(marker_yaw))
+
+
 def draw(bgr, g, label):
     out = bgr.copy()
     if g:
@@ -553,6 +609,26 @@ def draw_rejects(bgr, rejected):
     return bgr
 
 
+def _tune_aruco_params(params):
+    """Relax OpenCV ArUco detector thresholds for foreshortened/angled corner baskets."""
+    tweaks = {
+        "minMarkerPerimeterRate": 0.015,
+        "polygonalApproxAccuracyRate": 0.05,
+        "adaptiveThreshWinSizeMin": 3,
+        "adaptiveThreshWinSizeMax": 35,
+        "adaptiveThreshWinSizeStep": 4,
+        "perspectiveRemoveIgnoredMarginPerCell": 0.2,
+        "minMarkerDistanceRate": 0.03,
+        "errorCorrectionRate": 0.8,
+    }
+    for attr, val in tweaks.items():
+        if hasattr(params, attr):
+            setattr(params, attr, val)
+    if hasattr(params, "cornerRefinementMethod") and hasattr(cv2.aruco, "CORNER_REFINE_SUBPIX"):
+        params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+    return params
+
+
 def _get_aruco_detector(dict_name=ARUCO_DICT_NAME):
     """Return cached `(aruco_dict, params, detector_or_None)` supporting OpenCV 3.x through 4.x."""
     if dict_name in _ARUCO_CACHE:
@@ -562,15 +638,12 @@ def _get_aruco_detector(dict_name=ARUCO_DICT_NAME):
     dict_id = getattr(cv2.aruco, dict_name)
     if hasattr(cv2.aruco, "ArucoDetector"):
         adict = cv2.aruco.getPredefinedDictionary(dict_id)
-        params = cv2.aruco.DetectorParameters()
-        if hasattr(params, "cornerRefinementMethod") and hasattr(cv2.aruco, "CORNER_REFINE_SUBPIX"):
-            params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+        params = _tune_aruco_params(cv2.aruco.DetectorParameters())
         detector = cv2.aruco.ArucoDetector(adict, params)
     else:
         adict = cv2.aruco.Dictionary_get(dict_id) if hasattr(cv2.aruco, "Dictionary_get") else cv2.aruco.getPredefinedDictionary(dict_id)
         params = cv2.aruco.DetectorParameters_create() if hasattr(cv2.aruco, "DetectorParameters_create") else cv2.aruco.DetectorParameters()
-        if hasattr(params, "cornerRefinementMethod") and hasattr(cv2.aruco, "CORNER_REFINE_SUBPIX"):
-            params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+        params = _tune_aruco_params(params)
         detector = None
     _ARUCO_CACHE[dict_name] = (adict, params, detector)
     return _ARUCO_CACHE[dict_name]
@@ -952,6 +1025,19 @@ def self_check():
     nxt_bright, done_bright = compute_next_wrist_exposure(90, 185.0)
     assert (not done_bright) and WRIST_EXPOSURE_MIN <= nxt_bright < 90, (nxt_bright, done_bright)
 
+    # Stacked garments: small dark sock on top of large white towel must pick TOP (dark)
+    pile = floor.copy()
+    cv2.rectangle(pile, (180, 160), (480, 380), (235, 235, 235), -1)  # large white towel on bottom
+    cv2.rectangle(pile, (270, 220), (390, 310), (15, 15, 15), -1)     # smaller dark sock on top
+    g_pile = find_wrist(pile, floor_lab=frozen_lab)
+    assert g_pile is not None and g_pile["color"] == "dark", g_pile
+
+    assert compute_wrist_approach_mecanum_vy(50.0, 28) > 0.0
+    assert compute_wrist_approach_mecanum_vy(15.0, 28) == 0.0
+    assert compute_basket_strafe_vy(math.radians(20.0)) < 0.0
+    assert compute_basket_strafe_vy(-math.radians(20.0)) > 0.0
+    assert compute_basket_strafe_vy(math.radians(8.0)) == 0.0
+
     print("self-check ok")
 
 
@@ -1098,11 +1184,16 @@ def execute_drop_sequence(rospy, joints_pub, drop_pose, grip_pulse, dur_s=2, ret
     if rospy.is_shutdown():
         return False
 
-    print("[DROP] Stage 3/4: Opening gripper (ID 10=%d)..." % GRIPPER_MIN, flush=True)
+    print("[DROP] Stage 3/4: Opening gripper (ID 10=%d) + wrist shake..." % GRIPPER_MIN, flush=True)
     send_servos(joints_pub, ((10, GRIPPER_MIN),), 1)
-    rospy.sleep(1.35)
+    rospy.sleep(0.8)
     if rospy.is_shutdown():
         return False
+    for roll_p in (220, 780, 500):
+        send_servos(joints_pub, ((5, roll_p),), 1)
+        rospy.sleep(0.55)
+        if rospy.is_shutdown():
+            return False
 
     print("[DROP] Stage 4/4: Returning arm to observe pose...", flush=True)
     send_arm_pose(joints_pub, J1_CENTER, return_pose or POSE_OBSERVE, GRIPPER_MIN, dur)

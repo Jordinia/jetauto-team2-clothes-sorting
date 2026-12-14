@@ -405,27 +405,33 @@ def waypoint_yaws(points, origin_x, origin_y, resolution):
 class TemporalGarmentGate:
     """Require spatially consistent consecutive Orbbec or wrist detections before interrupting nav."""
 
-    def __init__(self, orb_hits_req=ORBBEC_INTERRUPT_HITS, wri_hits_req=WRIST_INTERRUPT_HITS, max_dx=70.0, max_dy=45.0):
+    def __init__(self, orb_hits_req=ORBBEC_INTERRUPT_HITS, wri_hits_req=WRIST_INTERRUPT_HITS, max_dx=70.0, max_dy=45.0, miss_grace=0):
         self.orb_hits_req = int(orb_hits_req)
         self.wri_hits_req = int(wri_hits_req)
         self.max_dx = float(max_dx)
         self.max_dy = float(max_dy)
+        self.miss_grace = int(miss_grace)
         self.orb_hits = 0
         self.wri_hits = 0
+        self._orb_misses = 0
         self.prev_orb = None
         self.last_source = None
 
     def reset(self):
         self.orb_hits = 0
         self.wri_hits = 0
+        self._orb_misses = 0
         self.prev_orb = None
         self.last_source = None
 
     def update(self, g_o, g_w):
         if g_o is None:
-            self.orb_hits = 0
-            self.prev_orb = None
+            self._orb_misses += 1
+            if self._orb_misses > self.miss_grace:
+                self.orb_hits = 0
+                self.prev_orb = None
         else:
+            self._orb_misses = 0
             if (
                 self.prev_orb is not None
                 and g_o["color"] == self.prev_orb["color"]
@@ -862,7 +868,7 @@ def _run_approach_and_pick(
             return True
         return False
 
-    def drive(vx=0.0, wz=0.0):
+    def drive(vx=0.0, wz=0.0, vy=0.0):
         if args.no_drive_pick:
             return
         t = Twist()
@@ -870,6 +876,8 @@ def _run_approach_and_pick(
             cmd_pub.publish(t)
             return
         t.linear.x = float(vx)
+        if hasattr(t.linear, "y"):
+            t.linear.y = float(vy)
         t.angular.z = float(wz)
         cmd_pub.publish(t)
 
@@ -1025,7 +1033,14 @@ def _run_approach_and_pick(
                         return False, None
                 else:
                     settle_hits = 0
-                    drive(vx, wz)
+                    vy = 0.0
+                    vy_fn = getattr(gp, "compute_wrist_approach_mecanum_vy", None)
+                    if vy_fn is not None and float(state.get("all_min_m", 0.0)) >= 0.30:
+                        vy_cand = float(vy_fn(stop_px[0] - g_w["cx"], args.tol_x))
+                        if abs(vy_cand) > 0.0:
+                            vy = vy_cand
+                            wz = 0.0
+                    drive(vx, wz, vy=vy)
                     note = "wrist approach err=(%+.0f,%+.0f)" % (err_x, err_y)
             if (time.time() - t0) > gp.GRAB_TIMEOUT_S and not args.no_drive_pick:
                 stop_wheels()
@@ -1163,9 +1178,11 @@ def _deliver_to_basket(
         stale_hits = 0
         blocked_hits = 0
         oblique_hits = 0
+        strafe_hits = 0
         last_dock_tok = None
         last_log = 0.0
         max_yaw_rad = math.radians(getattr(args, "basket_max_yaw_deg", 35.0))
+        strafe_fn = getattr(gp, "compute_basket_strafe_vy", None)
 
         while not rospy.is_shutdown():
             loop_t = time.monotonic()
@@ -1212,6 +1229,18 @@ def _deliver_to_basket(
                     tm_det["cx"], tm_det["dist_z"], stop_dist_m=args.basket_stop_dist,
                     marker_yaw=tm_det.get("marker_yaw"), max_yaw_rad=max_yaw_rad,
                 )
+                vy = 0.0
+                if (
+                    strafe_fn is not None
+                    and strafe_hits < 15
+                    and abs(320.0 - tm_det["cx"]) <= 65.0
+                    and float(state.get("all_min_m", 0.0)) >= 0.30
+                ):
+                    vy_cand = float(strafe_fn(tm_det.get("marker_yaw")))
+                    if abs(vy_cand) > 0.0:
+                        vy = vy_cand
+                        settled = False
+                        strafe_hits += 1
                 blocked = False
                 front_min = float(state.get("front_min_m", 0.0))
                 if vx > 0.0 and front_min < args.basket_front_stop:
@@ -1222,12 +1251,13 @@ def _deliver_to_basket(
                     vx = 0.0
                     settled = False
                     blocked = True
-                if abs(wz) > 0.0 and float(state.get("all_min_m", 0.0)) < 0.26:
+                if (abs(wz) > 0.0 or abs(vy) > 0.0) and float(state.get("all_min_m", 0.0)) < 0.26:
                     wz = 0.0
+                    vy = 0.0
                     settled = False
                     blocked = True
 
-                if blocked and vx == 0.0 and wz == 0.0:
+                if blocked and vx == 0.0 and wz == 0.0 and vy == 0.0:
                     blocked_hits += 1
                     oblique_hits = 0
                     settle_hits = 0
@@ -1261,7 +1291,7 @@ def _deliver_to_basket(
                     if settle_hits >= gp.BASKET_SETTLE_HITS:
                         stop_wheels()
                         return True
-                elif vx == 0.0 and wz == 0.0:
+                elif vx == 0.0 and wz == 0.0 and vy == 0.0:
                     blocked_hits = 0
                     oblique_hits += 1
                     settle_hits = 0
@@ -1286,6 +1316,8 @@ def _deliver_to_basket(
                     if not args.no_drive_pick:
                         tw = Twist()
                         tw.linear.x = vx
+                        if hasattr(tw.linear, "y"):
+                            tw.linear.y = vy
                         tw.angular.z = wz
                         cmd_pub.publish(tw)
                     yaw_str = (" yaw=%.0fdeg" % math.degrees(tm_det["marker_yaw"])) if tm_det.get("marker_yaw") is not None else ""
@@ -1340,7 +1372,7 @@ def _deliver_to_basket(
         _publish_basket_markers(baskets_pub, rospy, basket_reg, staging_pose=None)
         return True
 
-    def peek_for_target():
+    def peek_for_target(sweep_s=1.5):
         t_end = time.monotonic() + 2.0
         while time.monotonic() < t_end and not rospy.is_shutdown():
             markers_v, _ = scan_tick("verify", "checking ID%d at staging" % target_id)
@@ -1350,7 +1382,7 @@ def _deliver_to_basket(
         for wz_dir in (0.30, -0.30):
             if rospy.is_shutdown() or args.no_drive_pick or not turn_is_clear():
                 break
-            p_end = time.monotonic() + 1.1
+            p_end = time.monotonic() + float(sweep_s)
             while time.monotonic() < p_end and not rospy.is_shutdown():
                 if not turn_is_clear():
                     stop_wheels()
@@ -1366,7 +1398,28 @@ def _deliver_to_basket(
             stop_wheels()
         return False
 
-    for _attempt in range(3):
+    def spin_360():
+        if rospy.is_shutdown() or args.no_drive_pick or not turn_is_clear():
+            return None
+        s_end = time.monotonic() + 12.0
+        while time.monotonic() < s_end and not rospy.is_shutdown():
+            if not turn_is_clear():
+                stop_wheels()
+                return None
+            tw = Twist()
+            tw.angular.z = 0.28
+            cmd_pub.publish(tw)
+            markers_s, _ = scan_tick("search-basket", "360 scan for ID%d" % target_id)
+            tm_det = find_target(markers_s)
+            if tm_det is not None:
+                stop_wheels()
+                return tm_det
+            time.sleep(0.08)
+        stop_wheels()
+        return None
+
+    cache_misses = 0
+    for _attempt in range(4):
         if rospy.is_shutdown():
             return False
         info = basket_reg.get(target_id)
@@ -1399,18 +1452,36 @@ def _deliver_to_basket(
                 cancel_nav_and_stop()
                 if basket_reg.revision(target_id) != goal_rev:
                     print("[BASKET] ID%d moved mid-transit; replanning to updated pose..." % target_id, flush=True)
+                    cache_misses = 0
                     continue
                 with tf_lock:
                     tf_after = _resolve_tf_chain(tf_edges, "map", "base_footprint")
                 dist_stg = math.hypot(tf_after[0] - sx, tf_after[1] - sy) if tf_after is not None else 999.0
                 if not ok_stg and dist_stg > 0.45:
-                    print("[BASKET] Staging nav failed (dist=%.2fm); aborting visual approach and retrying..." % dist_stg, flush=True)
+                    cache_misses += 1
+                    print("[BASKET] Staging nav failed (dist=%.2fm, miss %d/2)..." % (dist_stg, cache_misses), flush=True)
+                    if cache_misses < 2:
+                        continue
                     basket_reg.invalidate(target_id)
                     _publish_basket_markers(baskets_pub, rospy, basket_reg, staging_pose=None)
                     continue
                 if peek_for_target():
                     if align_and_check_dock():
                         return drop_and_clear()
+                cache_misses += 1
+                if cache_misses < 2:
+                    print("[BASKET] ID%d not locked at (%.2f, %.2f); backing up briefly to re-acquire (miss 1/2)..." % (
+                        target_id, info["x"], info["y"]
+                    ), flush=True)
+                    if reverse_is_clear() and not args.no_drive_pick:
+                        t_rev = time.monotonic() + 1.2
+                        while time.monotonic() < t_rev and not rospy.is_shutdown() and reverse_is_clear():
+                            tw = Twist()
+                            tw.linear.x = -0.10
+                            cmd_pub.publish(tw)
+                            time.sleep(0.05)
+                        stop_wheels()
+                    continue
                 print("[BASKET] ID%d missing or moved from (%.2f, %.2f); clearing stale pose & searching..." % (
                     target_id, info["x"], info["y"]
                 ), flush=True)
@@ -1418,10 +1489,14 @@ def _deliver_to_basket(
                 _publish_basket_markers(baskets_pub, rospy, basket_reg, staging_pose=None)
 
         print("[BASKET] Searching arena for ID%d (%s) while holding garment..." % (target_id, color), flush=True)
-        found_det = None
-        for (iy, ix), wyaw in zip(points, yaws):
+        found_det = spin_360() if points else None
+        for idx_s, ((iy, ix), wyaw) in enumerate(zip(points, yaws)):
             if rospy.is_shutdown() or found_det is not None:
                 break
+            if idx_s > 0 and (idx_s % 2) == 0:
+                found_det = spin_360()
+                if found_det is not None:
+                    break
             gx = nav_ctx["x0"] + (ix + 0.5) * nav_ctx["res"]
             gy = nav_ctx["y0"] + (iy + 0.5) * nav_ctx["res"]
             if basket_reg.is_near_basket(gx, gy, radius_m=args.basket_exclude_radius):
@@ -1568,7 +1643,10 @@ def _run_patrol_loop(
     publish_patrol_path()
     refresh_arena_from_live_map()
 
-    gate = TemporalGarmentGate()
+    if gp.GARMENT_DETECTOR is not None:
+        gate = TemporalGarmentGate(orb_hits_req=2, wri_hits_req=2, max_dx=95.0, max_dy=60.0, miss_grace=1)
+    else:
+        gate = TemporalGarmentGate()
     cooldown_until = [0.0]
     drop_exclusions = []
     drop_ctx = (drop_exclusions, args.drop_zone_radius)
@@ -2371,7 +2449,7 @@ def main():
         joints_pub = rospy.Publisher("/servo_controllers/port_id_1/multi_id_pos_dur", MultiRawIdPosDur, queue_size=1)
         debug_pub = rospy.Publisher("~image_result", Image, queue_size=1)
         baskets_pub = rospy.Publisher("/team2_mission/baskets", MarkerArray, queue_size=1, latch=True)
-        basket_reg = BasketRegistry(confirm_hits=3)
+        basket_reg = BasketRegistry(confirm_hits=2)
         cam_info_ctx = {"K": None, "D": None}
         client = actionlib.SimpleActionClient("/move_base", MoveBaseAction)
         if not client.wait_for_server(rospy.Duration(45)):
@@ -2481,7 +2559,7 @@ def main():
 
         if args.command == "explore-pick":
             print("[EXPLORE-PICK] Exploring & scanning for garments...", flush=True)
-            gate = TemporalGarmentGate()
+            gate = TemporalGarmentGate(orb_hits_req=2, wri_hits_req=2, max_dx=95.0, max_dy=60.0, miss_grace=1) if gp.GARMENT_DETECTOR is not None else TemporalGarmentGate()
             exp_t0 = time.monotonic()
             while child.poll() is None and not rospy.is_shutdown():
                 if (time.monotonic() - exp_t0) > 15.0 and (time.monotonic() - scan_time[0]) > 4.0:
