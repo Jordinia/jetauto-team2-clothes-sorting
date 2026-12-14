@@ -288,7 +288,7 @@ def compute_next_wrist_exposure(
     if float(band[0]) <= float(floor_l) <= float(band[1]):
         return cur, True
     ratio = float(target_l) / max(float(floor_l), 12.0)
-    scale = max(0.35, min(3.0, ratio ** 2.2))
+    scale = max(0.40, min(2.5, ratio ** 1.15))
     nxt = clamp(cur * scale, lo_exp, hi_exp)
     return nxt, abs(nxt - cur) <= 3
 
@@ -316,14 +316,16 @@ def lock_wrist_exposure(value=WRIST_EXPOSURE, settle_s=0.45):
     return exp
 
 
-def autotune_wrist_exposure(get_bgr, initial=WRIST_EXPOSURE, max_steps=4, settle_s=0.35, set_exposure_fn=None):
+def autotune_wrist_exposure(get_bgr, initial=WRIST_EXPOSURE, max_steps=4, settle_s=0.35, first_settle_s=0.55, set_exposure_fn=None):
     """Tune manual wrist `exposure_absolute` once on empty floor toward L*=[95..125], then keep locked."""
-    set_exp = set_exposure_fn if set_exposure_fn is not None else (lambda v: lock_wrist_exposure(v, settle_s=settle_s))
     cur = clamp(initial, WRIST_EXPOSURE_MIN, WRIST_EXPOSURE_MAX)
     cal_mask = None
     floor_l = None
     for step in range(1, int(max_steps) + 1):
-        set_exp(cur)
+        if set_exposure_fn is not None:
+            set_exposure_fn(cur)
+        else:
+            lock_wrist_exposure(cur, settle_s=(first_settle_s if step == 1 else settle_s))
         bgr = get_bgr()
         if bgr is None and step == 1:
             t_wait = time.monotonic() + 1.2
