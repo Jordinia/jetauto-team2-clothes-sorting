@@ -1952,6 +1952,19 @@ def self_check():
     print("team2_mission self-check ok")
 
 
+def _parse_wrist_exposure(val):
+    s = str(val).strip().lower()
+    if s == "auto":
+        return "auto"
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("wrist exposure must be 'auto' or non-negative integer, got %r" % (val,))
+    if n < 0:
+        raise argparse.ArgumentTypeError("wrist exposure must be >= 0 or 'auto'")
+    return n
+
+
 def parse_args():
     p = argparse.ArgumentParser(description="Team 2 integrated SLAM explore / AMCL patrol + garment pick controller")
     p.add_argument("--self-check", action="store_true", help="Run offline unit checks and exit")
@@ -1989,7 +2002,7 @@ def parse_args():
     p.add_argument("--tol-x", type=int, default=28, help="Wrist stop x tolerance px (default: 28)")
     p.add_argument("--tol-y", type=int, default=24, help="Wrist stop y tolerance px (default: 24)")
     p.add_argument("--back-off", type=float, default=0.30, help="Reverse m after grip closes before full lift, clamped by map clearance; 0 = off (default: 0.30)")
-    p.add_argument("--wrist-exposure", type=int, default=90, help="Fixed v4l2 wrist exposure_absolute during mission; 0 = keep auto (default: 90)")
+    p.add_argument("--wrist-exposure", type=_parse_wrist_exposure, default="auto", help="Wrist v4l2 exposure: 'auto' (autotune once at startup then lock), positive int (fixed), or 0 (keep continuous auto; default: auto)")
     p.add_argument("--delivery-mode", choices=["basket", "home"], default="basket", help="Post-pick target: ArUco baskets (ID 0=light, 1=dark) or fixed home (default: basket)")
     p.add_argument("--marker-size", type=float, default=0.10, help="Printed ArUco black square width in meters; measure with ruler (default: 0.10)")
     p.add_argument("--basket-stop-dist", type=float, default=0.75, help="Target Orbbec-to-marker stop distance m before dropping into basket (default: 0.75)")
@@ -2002,10 +2015,17 @@ def parse_args():
 
 
 def _calibrate_floor_labs(args, gp, latest, latest_lock):
-    """Sample 8 frames from both cameras and return median `(wrist_floor_lab, orb_floor_lab)`."""
+    """Autotune wrist exposure once if needed, sample 8 frames, and return median `(wrist_floor_lab, orb_floor_lab)`."""
     if args.no_pick:
         return None, None
-    gp.lock_wrist_exposure(args.wrist_exposure)  # auto exposure would invalidate the frozen wrist floor LAB below
+    def _get_wrist_bgr():
+        with latest_lock:
+            w_m = latest.get(gp.WRIST)
+        return None if w_m is None else gp.ros_image_to_bgr(w_m)
+    if args.wrist_exposure == "auto":
+        gp.autotune_wrist_exposure(_get_wrist_bgr)
+    else:
+        gp.lock_wrist_exposure(args.wrist_exposure)  # auto exposure would invalidate the frozen wrist floor LAB below
     samples = []
     orb_samples = []
     cal_mask = None
@@ -2229,7 +2249,7 @@ def main():
         or args.drop_zone_radius <= 0
         or args.pick_search_timeout <= 0
         or args.back_off < 0
-        or args.wrist_exposure < 0
+        or (args.wrist_exposure != "auto" and int(args.wrist_exposure) < 0)
         or args.marker_size <= 0
         or args.basket_stop_dist <= 0
         or args.basket_front_stop <= 0

@@ -89,6 +89,12 @@ LIFT_FRACTION = 0.3     # grip-and-reverse arm pose: 30% of the way from the pic
 BACK_OFF_SPEED = 0.08   # m/s reverse after gripping
 WRIST_DEV = "/dev/usb_cam"
 WRIST_EXPOSURE = 90     # v4l2 exposure_absolute; 2026-12-03 room: floor L~103, white p95 L~232, no clipping. 0 = keep auto
+WRIST_EXPOSURE_MIN = 20
+WRIST_EXPOSURE_MAX = 400
+WRIST_FLOOR_L_TARGET = 110.0
+WRIST_FLOOR_L_BAND = (95.0, 125.0)
+WRIST_POWER_LINE_HZ = 2  # 60 Hz AC mains (Taiwan classrooms)
+_WRIST_EXP_ATEXIT_REGISTERED = False
 
 NEAR_MM = 680           # outside Orbbec Astra Pro Plus 600 mm minimum depth range
 NEAR_PIXELS = 400
@@ -258,21 +264,87 @@ def _describe(lab, cand):
     return {"cx": cx, "cy": cy, "area": area, "box": (x, y, w, h), "L": l_med, "color": color, "edge": edge}
 
 
-def lock_wrist_exposure(value=WRIST_EXPOSURE):
+def parse_wrist_exposure(val):
+    """Parse `--wrist-exposure`: `'auto'` (autotune once & lock) or non-negative integer."""
+    s = str(val).strip().lower()
+    if s == "auto":
+        return "auto"
+    n = int(val)
+    if n < 0:
+        raise ValueError("wrist exposure must be >= 0 or 'auto'")
+    return n
+
+
+def compute_next_wrist_exposure(
+    cur_exp,
+    floor_l,
+    target_l=WRIST_FLOOR_L_TARGET,
+    band=WRIST_FLOOR_L_BAND,
+    lo_exp=WRIST_EXPOSURE_MIN,
+    hi_exp=WRIST_EXPOSURE_MAX,
+):
+    """Compute next manual `exposure_absolute` toward empty-floor L* target; return `(next_exp, settled)`."""
+    cur = int(cur_exp)
+    if float(band[0]) <= float(floor_l) <= float(band[1]):
+        return cur, True
+    ratio = float(target_l) / max(float(floor_l), 12.0)
+    scale = max(0.35, min(3.0, ratio ** 2.2))
+    nxt = clamp(cur * scale, lo_exp, hi_exp)
+    return nxt, abs(nxt - cur) <= 3
+
+
+def lock_wrist_exposure(value=WRIST_EXPOSURE, settle_s=0.45):
     """Fix wrist exposure so the frozen floor LAB stays valid; auto is restored at exit.
 
     With auto exposure a white garment filling the view darkens the floor (L 148 -> 85 measured), so
     shaded cloth stops looking 'light' and floor shadows start looking like 'dark' garments.
     White balance stays auto: this camera's manual WB turns the whole image green.
     """
-    if value <= 0:
-        return
+    global _WRIST_EXP_ATEXIT_REGISTERED
+    if value is None or int(value) == 0:
+        return 0
     import atexit
     import subprocess
+    exp = int(value)
     ctl = ["v4l2-ctl", "-d", WRIST_DEV, "-c"]
-    subprocess.call(ctl + ["exposure_auto=1,exposure_absolute=%d" % value])
-    atexit.register(subprocess.call, ctl + ["exposure_auto=3"])
-    time.sleep(1.0)
+    subprocess.call(ctl + ["power_line_frequency=%d,exposure_auto=1" % WRIST_POWER_LINE_HZ])
+    subprocess.call(ctl + ["exposure_absolute=%d" % exp])
+    if not _WRIST_EXP_ATEXIT_REGISTERED:
+        atexit.register(subprocess.call, ctl + ["exposure_auto=3"])
+        _WRIST_EXP_ATEXIT_REGISTERED = True
+    time.sleep(max(0.0, float(settle_s)))
+    return exp
+
+
+def autotune_wrist_exposure(get_bgr, initial=WRIST_EXPOSURE, max_steps=4, settle_s=0.35, set_exposure_fn=None):
+    """Tune manual wrist `exposure_absolute` once on empty floor toward L*=[95..125], then keep locked."""
+    set_exp = set_exposure_fn if set_exposure_fn is not None else (lambda v: lock_wrist_exposure(v, settle_s=settle_s))
+    cur = clamp(initial, WRIST_EXPOSURE_MIN, WRIST_EXPOSURE_MAX)
+    cal_mask = None
+    floor_l = None
+    for step in range(1, int(max_steps) + 1):
+        set_exp(cur)
+        bgr = get_bgr()
+        if bgr is None and step == 1:
+            t_wait = time.monotonic() + 1.2
+            while bgr is None and time.monotonic() < t_wait:
+                time.sleep(0.08)
+                bgr = get_bgr()
+        if bgr is None:
+            print("[EXPOSURE] WARNING: no wrist frame for autotune; keeping exposure_absolute=%d" % cur, flush=True)
+            return cur
+        if cal_mask is None or cal_mask.shape[:2] != bgr.shape[:2]:
+            cal_mask = wrist_calibration_mask(bgr.shape[0], bgr.shape[1])
+        floor_l = float(compute_floor_lab(bgr, cal_mask)[0])
+        nxt, done = compute_next_wrist_exposure(cur, floor_l)
+        if done or step >= int(max_steps):
+            print(
+                "[EXPOSURE] Locked wrist exposure_absolute=%d (floor L*=%.1f, steps=%d)" % (cur, floor_l, step),
+                flush=True,
+            )
+            return cur
+        cur = nxt
+    return cur
 
 
 def compute_floor_lab(bgr, mask):
@@ -870,6 +942,14 @@ def self_check():
     mid = back_off_lift_pose(PICK_POSES["far"], CARRY_POSES["high"])
     assert all(min(PICK_POSES["far"][j], CARRY_POSES["high"][j]) <= mid[j] <= max(PICK_POSES["far"][j], CARRY_POSES["high"][j]) for j in mid), mid
 
+    assert parse_wrist_exposure("auto") == "auto" and parse_wrist_exposure("AUTO") == "auto"
+    assert parse_wrist_exposure("150") == 150 and parse_wrist_exposure(0) == 0
+    assert compute_next_wrist_exposure(90, 108.0) == (90, True)
+    nxt_dark, done_dark = compute_next_wrist_exposure(90, 45.0)
+    assert (not done_dark) and nxt_dark > 200 and nxt_dark <= WRIST_EXPOSURE_MAX, (nxt_dark, done_dark)
+    nxt_bright, done_bright = compute_next_wrist_exposure(90, 185.0)
+    assert (not done_bright) and WRIST_EXPOSURE_MIN <= nxt_bright < 90, (nxt_bright, done_bright)
+
     print("self-check ok")
 
 
@@ -1053,7 +1133,7 @@ def parse_args():
     p.add_argument("--duration", type=int, default=2, help="Arm move duration in integer seconds >= 1 (default: 2)")
     p.add_argument("--no-floor-cal", action="store_true", help="Disable startup frozen wrist floor calibration")
     p.add_argument("--back-off", type=float, default=0.30, help="Reverse this many m after the grip closes, before the full lift, 0 = off (default: 0.30)")
-    p.add_argument("--wrist-exposure", type=int, default=WRIST_EXPOSURE, help="Fixed wrist exposure_absolute during the run, 0 = auto (default: %d)" % WRIST_EXPOSURE)
+    p.add_argument("--wrist-exposure", type=parse_wrist_exposure, default="auto", help="Wrist exposure: 'auto' (autotune once at startup then lock), positive int (fixed), or 0 (continuous auto; default: auto)")
     p.add_argument("--sort", action="store_true", help="Rotate base LEFT (850) for light or RIGHT (150) for dark instead of always RIGHT (150)")
     p.add_argument("--keep-center", action="store_true", help="Keep base centered at J1=500 after lift instead of rotating RIGHT (150)")
     p.add_argument("--test-aruco", action="store_true", help="Stationary Orbbec ArUco range/ID test (streams annotated view, no wheel/arm motion)")
@@ -1207,7 +1287,10 @@ def main():
     )
     send_arm_pose(joints_pub, J1_CENTER, observe_pose, GRIPPER_MIN, dur_s)
     time.sleep(dur_s + 0.5)
-    lock_wrist_exposure(args.wrist_exposure)
+    if args.wrist_exposure == "auto":
+        autotune_wrist_exposure(lambda: ros_image_to_bgr(latest.get(WRIST)))
+    else:
+        lock_wrist_exposure(args.wrist_exposure)
 
     wrist_floor_lab = None
     orb_floor_lab = None

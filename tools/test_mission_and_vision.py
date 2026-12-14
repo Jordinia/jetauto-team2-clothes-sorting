@@ -360,12 +360,59 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
             sys.argv = ["team2_mission.py", "auto", "arena_dec4"]
             parsed = tm.parse_args()
             self.assertAlmostEqual(parsed.back_off, 0.30)
-            self.assertEqual(parsed.wrist_exposure, 90)
+            self.assertEqual(parsed.wrist_exposure, "auto")
 
             sys.argv = ["team2_mission.py", "auto", "arena_dec4", "--back-off", "0", "--wrist-exposure", "0"]
             parsed_off = tm.parse_args()
             self.assertAlmostEqual(parsed_off.back_off, 0.0)
             self.assertEqual(parsed_off.wrist_exposure, 0)
+
+            sys.argv = ["team2_mission.py", "auto", "arena_dec4", "--wrist-exposure", "150"]
+            parsed_fixed = tm.parse_args()
+            self.assertEqual(parsed_fixed.wrist_exposure, 150)
+
+            # Autotune wrist exposure: bright lab fast-path (1 step), dim room, bright sun, missing frame
+            def make_synth_cam(ambient_gain):
+                cur_e = [90]
+
+                def set_exp(v):
+                    cur_e[0] = int(v)
+
+                def get_bgr():
+                    val = int(round(max(8.0, min(250.0, 255.0 * ((ambient_gain * (cur_e[0] / 90.0)) ** (1.0 / 2.2))))))
+                    return np.full((480, 640, 3), (val, val, val), dtype=np.uint8)
+
+                return cur_e, set_exp, get_bgr
+
+            # Bright lab (~0.135 linear reflectance at exp=90 -> L*~106): settles in 1 step at 90
+            hist_lab = []
+            _, set_lab, get_lab = make_synth_cam(0.135)
+            out_lab = gp.autotune_wrist_exposure(get_lab, set_exposure_fn=lambda v: (hist_lab.append(v), set_lab(v)))
+            self.assertEqual(out_lab, 90)
+            self.assertEqual(len(hist_lab), 1)
+
+            # Dark classroom (3x dimmer -> ambient_gain=0.045): converges inside L*=[95, 125] within <= 4 steps
+            hist_dark = []
+            _, set_dark, get_dark = make_synth_cam(0.045)
+            out_dark = gp.autotune_wrist_exposure(get_dark, set_exposure_fn=lambda v: (hist_dark.append(v), set_dark(v)))
+            self.assertGreater(out_dark, 180)
+            self.assertLessEqual(len(hist_dark), 4)
+            dark_l = float(gp.compute_floor_lab(get_dark(), gp.wrist_calibration_mask(480, 640))[0])
+            self.assertTrue(95.0 <= dark_l <= 125.0, dark_l)
+
+            # Sunlight room (2.5x brighter -> ambient_gain=0.3375): steps down inside L*=[95, 125]
+            hist_sun = []
+            _, set_sun, get_sun = make_synth_cam(0.3375)
+            out_sun = gp.autotune_wrist_exposure(get_sun, set_exposure_fn=lambda v: (hist_sun.append(v), set_sun(v)))
+            self.assertLess(out_sun, 60)
+            self.assertLessEqual(len(hist_sun), 4)
+            sun_l = float(gp.compute_floor_lab(get_sun(), gp.wrist_calibration_mask(480, 640))[0])
+            self.assertTrue(95.0 <= sun_l <= 125.0, sun_l)
+
+            # Missing wrist frame fallback returns initial=90 cleanly without stalling
+            with mock.patch.object(gp.time, "sleep", lambda _s: None):
+                out_none = gp.autotune_wrist_exposure(lambda: None, set_exposure_fn=lambda _v: None)
+                self.assertEqual(out_none, 90)
         finally:
             sys.argv = old_argv
 

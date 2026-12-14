@@ -20,6 +20,7 @@ param(
     [ValidateSet("basket", "low", "full-horiz", "high-basket")]
     [string]$DropPreset = "basket",
     [int]$ExploreTimeout = 120,
+    [string]$WristExposure = "auto",
     [switch]$ViewersOnly,
     [switch]$FinishMap,
     [switch]$Stop,
@@ -149,6 +150,7 @@ $missionFlags = @(
     "--basket-max-yaw-deg", (Format-Invariant $BasketMaxYawDeg),
     "--basket-exclude-radius", (Format-Invariant $BasketExcludeRadius),
     "--drop-preset", $DropPreset,
+    "--wrist-exposure", $WristExposure,
     "--explore-timeout", $ExploreTimeout
 )
 if ($WaitEnter) { $missionFlags += "--wait-enter" }
