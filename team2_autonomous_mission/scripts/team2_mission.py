@@ -903,6 +903,8 @@ def _run_approach_and_pick(
     wrist_lost = 0
     last_color = None
     last_bsk_scan = 0.0
+    nudge_cmd = (0.0, 0.0, 0.0)
+    nudge_until = (0.0, 0.0)  # (stop moving at, next decision at)
 
     while not rospy.is_shutdown():
         loop_t = time.time()
@@ -992,7 +994,13 @@ def _run_approach_and_pick(
                     stop_wheels()
                     return False, None
         else:
-            if g_w is None:
+            if time.time() < nudge_until[1]:
+                # ponytail: left/right fixes are nudge-then-look. Camera + detection + base lag (~0.3 s) made continuous
+                # correction at the stiction-floor speed overshoot the +-tol_x box and swing side to side.
+                moving = time.time() < nudge_until[0]
+                drive(*(nudge_cmd if moving else (0.0, 0.0, 0.0)))
+                note = "wrist nudge" if moving else "wrist look (waiting for frame after stop)"
+            elif g_w is None:
                 settle_hits = 0
                 wrist_lost += 1
                 if start_phase == "grab" and wrist_lost <= 6 and state.get("back_min_m", 99.0) >= 0.30 and not args.no_drive_pick:
@@ -1053,6 +1061,9 @@ def _run_approach_and_pick(
                             vy = vy_cand
                             wz = 0.0
                     drive(vx, wz, vy=vy)
+                    if wz != 0.0 or vy != 0.0:
+                        nudge_cmd = (vx, wz, vy)
+                        nudge_until = (time.time() + gp.WRIST_NUDGE_S, time.time() + gp.WRIST_NUDGE_S + gp.WRIST_LOOK_S)
                     note = "wrist approach err=(%+.0f,%+.0f)" % (err_x, err_y)
             if (time.time() - t0) > gp.GRAB_TIMEOUT_S and not args.no_drive_pick:
                 stop_wheels()
