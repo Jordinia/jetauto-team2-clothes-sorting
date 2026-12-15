@@ -505,11 +505,20 @@ class BasketRegistry(object):
             wx = float(robot_x) + float(xb) * c - float(yb) * s
             wy = float(robot_y) + float(xb) * s + float(yb) * c
             color = m.get("color") or ("light" if mid == 0 else "dark")
+            # map-frame unit vector the printed marker face points along (camera-relative marker_yaw + pi).
+            # ponytail: 10 cm marker PnP yaw flips to its mirror in 10-40% of frames beyond ~1.5 m (IPPE ambiguity,
+            # simulated at 0.5 px noise), so only learn it up close; a bigger marker would extend this range
+            my = m.get("marker_yaw")
+            face = None if my is None or m.get("dist_z", 9.9) > 1.2 else (
+                math.cos(robot_yaw + my + math.pi), math.sin(robot_yaw + my + math.pi))
 
             cur = self.baskets.get(mid)
             if cur is not None and math.hypot(wx - cur["x"], wy - cur["y"]) <= self.max_jump_m:
                 cur["x"] = 0.35 * wx + 0.65 * cur["x"]
                 cur["y"] = 0.35 * wy + 0.65 * cur["y"]
+                if face is not None:
+                    fx, fy = cur.get("face") or face
+                    cur["face"] = (0.35 * face[0] + 0.65 * fx, 0.35 * face[1] + 0.65 * fy)
                 cur["view_x"] = float(robot_x)
                 cur["view_y"] = float(robot_y)
                 cur["last_seen"] = ts
@@ -532,6 +541,7 @@ class BasketRegistry(object):
                 px, py = wx, wy
             self._pending[mid] = {
                 "x": px, "y": py, "view_x": float(robot_x), "view_y": float(robot_y), "hits": hits, "last_ts": ts,
+                "face": face or (pend.get("face") if hits > 1 else None),
             }
 
             if hits >= self.confirm_hits:
@@ -543,6 +553,7 @@ class BasketRegistry(object):
                     "y": py,
                     "view_x": float(robot_x),
                     "view_y": float(robot_y),
+                    "face": self._pending[mid]["face"],
                     "last_seen": ts,
                     "hits": hits,
                 }
@@ -590,13 +601,14 @@ class BasketRegistry(object):
         if info is None:
             return None
         bx, by = info["x"], info["y"]
-        vx, vy = info.get("view_x", robot_x), info.get("view_y", robot_y)
-        dx, dy = vx - bx, vy - by
-        norm = math.hypot(dx, dy)
-        if norm < 0.25:
-            dx, dy = robot_x - bx, robot_y - by
-            norm = math.hypot(dx, dy)
-        base_ang = math.atan2(dy, dx) if norm >= 1e-3 else 0.0
+        if info.get("face"):  # straight out from the marker face, so the marker is seen head-on at staging
+            dx, dy = info["face"]
+        else:
+            vx, vy = info.get("view_x", robot_x), info.get("view_y", robot_y)
+            dx, dy = vx - bx, vy - by
+            if math.hypot(dx, dy) < 0.25:
+                dx, dy = robot_x - bx, robot_y - by
+        base_ang = math.atan2(dy, dx) if math.hypot(dx, dy) >= 1e-3 else 0.0
 
         h, w = arena_mask.shape if arena_mask is not None else (0, 0)
         for dist in (float(staging_dist), 0.70, 0.95, 0.60, 1.10):
@@ -1481,7 +1493,7 @@ def _deliver_to_basket(
                             cmd_pub.publish(tw)
                             time.sleep(0.05)
                         stop_wheels()
-                    continue
+                    continue  # retry recomputes staging, now straight in front of the marker face if seen up close
                 print("[BASKET] ID%d missing or moved from (%.2f, %.2f); clearing stale pose & searching..." % (
                     target_id, info["x"], info["y"]
                 ), flush=True)
@@ -1549,8 +1561,9 @@ def _deliver_to_basket(
             _publish_basket_markers(baskets_pub, rospy, basket_reg, staging_pose=None)
             return False
 
-        if found_det["dist_z"] > 1.35 and basket_reg.get(target_id) is not None:
-            continue
+        too_oblique = abs(found_det.get("marker_yaw") or 0.0) > math.radians(getattr(args, "basket_max_yaw_deg", 35.0))
+        if (found_det["dist_z"] > 1.35 or too_oblique) and basket_reg.get(target_id) is not None:
+            continue  # go round to the staging pose in front of the marker instead of docking from here
         if align_and_check_dock():
             return drop_and_clear()
 
@@ -1985,6 +1998,15 @@ def self_check():
     assert trig and gate.orb_hits == 4
     gate.reset()
     assert gate.orb_hits == 0 and gate.wri_hits == 0
+
+    # Basket staging: robot at origin facing +y sees marker at (0, 1) facing map -135deg -> stage on that ray;
+    # no marker_yaw, or only seen from too far to trust it -> old "back toward where it was seen from" pose
+    for my, dz, want in ((-math.pi / 4, 1.0, (-0.566, 0.434)), (-math.pi / 4, 2.0, (0.0, 0.2)), (None, 1.0, (0.0, 0.2))):
+        reg = BasketRegistry(confirm_hits=3)
+        for t in (1.0, 2.0, 3.0):
+            reg.update_from_detections([{"id": 0, "x_base": 1.0, "y_base": 0.0, "dist_z": dz, "marker_yaw": my}], 0.0, 0.0, math.pi / 2, now_ts=t, frame_token=t)
+        stg = reg.compute_staging_pose(0, None, 0.0, 0.0, 0.05, 0.0, 0.0)
+        assert abs(stg[0] - want[0]) < 0.01 and abs(stg[1] - want[1]) < 0.01, (my, dz, stg)
 
     # Validate XML files and YAML config syntax
     for rel in ("package.xml", "launch/slam_patrol.launch", "launch/explore_only.launch", "launch/explore_and_pick.launch", "launch/patrol_and_pick.launch"):
