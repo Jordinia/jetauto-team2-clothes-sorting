@@ -56,8 +56,8 @@ flowchart TD
 ```
 
 ### Files Deployed in `team2_clothes_sorting/`
-- **[team2_garment_pick.py](file:///D:/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/team2_garment_pick.py):** Standalone Orbbec + wrist garment approach and pick node (no `automatic_pick.py` import). Uses startup frozen wrist floor LAB calibration, rejects `y <= 5` / `cy < 70` wrist false triggers, enforces min `0.06 m/s` / `0.18 rad/s` approach speeds against Mecanum stiction, widens settle window to `28Ã—24 px`, enforces integer `>= 1 s` servo durations, and uses `680 mm` Orbbec depth + `/scan` obstacle guards.
-- **[team2_garment_macro_backup.py](file:///D:/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/team2_garment_macro_backup.py):** Fallback controller combining live dual-camera detection with your verified `t` (`TAKE & CARRY RIGHT`: `POSE_DOWN_JOINTS` â†’ grip `700` â†’ `POSE_UP_JOINTS` â†’ `J1=150`) and `y` (`DROP & RESET`: center â†’ `POSE_BASKET_DROP_JOINTS` â†’ open `200` â†’ `ID4=290` compact) macros. Supports interactive `ssh -t` (`w/s/a/d`, `g` auto-nudge, `t`, `y`) and `--auto-approach`.
+- **[scripts/team2_garment_pick.py](file:///D:/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/scripts/team2_garment_pick.py):** Standalone Orbbec + wrist garment approach and pick node (no `automatic_pick.py` import). Uses startup frozen wrist floor LAB calibration, rejects `y <= 5` / `cy < 70` wrist false triggers, enforces min `0.06 m/s` / `0.18 rad/s` approach speeds against Mecanum stiction, widens settle window to `28Ã—24 px`, enforces integer `>= 1 s` servo durations, and uses `680 mm` Orbbec depth + `/scan` obstacle guards.
+- **[scripts/team2_garment_macro_backup.py](file:///D:/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/scripts/team2_garment_macro_backup.py):** Fallback controller combining live dual-camera detection with your verified `t` (`TAKE & CARRY RIGHT`: `POSE_DOWN_JOINTS` â†’ grip `700` â†’ `POSE_UP_JOINTS` â†’ `J1=150`) and `y` (`DROP & RESET`: center â†’ `POSE_BASKET_DROP_JOINTS` â†’ open `200` â†’ `ID4=290` compact) macros. Supports interactive `ssh -t` (`w/s/a/d`, `g` auto-nudge, `t`, `y`) and `--auto-approach`.
 - **[team2_autonomous_mission/](file:///D:/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/team2_autonomous_mission/):** Overlay ROS 1 Catkin package integrating Vinay's exploration/patrol code ([team2_mission.py](file:///D:/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/team2_autonomous_mission/scripts/team2_mission.py)), safe polygon footprint overrides ([safe_footprint_override.yaml](file:///D:/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/team2_autonomous_mission/config/safe_footprint_override.yaml): `[[-0.18,-0.14],[-0.18,0.14],[0.18,0.14],[0.18,-0.14]]`, TEB `min_obstacle_dist: 0.18 m` replacing vendor `robot_radius: 0.05 m`), and canonical `move_base` goal cancellation before visual pick. Includes a pure-NumPy fallback in `route()` if `scipy` is absent.
 
 ---
@@ -88,8 +88,8 @@ ssh jetauto@10.217.210.240 "for d in /sys/class/tty/ttyUSB*; do echo \"\$d -> \$
 Run these from Windows PowerShell (`--self-check` verifies Python 3.6 compatibility and XML/YAML syntax directly on JetAuto):
 
 ```powershell
-scp "D:\JOB\NTU\Projects\Class\Robotics\team2_clothes_sorting\team2_garment_pick.py" `
-    "D:\JOB\NTU\Projects\Class\Robotics\team2_clothes_sorting\team2_garment_macro_backup.py" `
+scp "D:\JOB\NTU\Projects\Class\Robotics\team2_clothes_sorting\scripts\team2_garment_pick.py" `
+    "D:\JOB\NTU\Projects\Class\Robotics\team2_clothes_sorting\scripts\team2_garment_macro_backup.py" `
     jetauto@10.217.210.240:/home/jetauto/team2_ws/scripts/
 
 ssh -t jetauto@10.217.210.240 "rm -rf /tmp/team2_autonomous_mission && mkdir -p ~/team2_ws/src"

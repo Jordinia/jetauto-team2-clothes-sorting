@@ -24,8 +24,8 @@ From Windows PowerShell inside `D:\JOB\NTU\Projects\Class\Robotics\team2_clothes
 
 ```powershell
 ssh jetauto@<ROBOT_IP> "mkdir -p /home/jetauto/team2_ws/scripts /home/jetauto/team2_ws/dataset"
-scp capture_frames.py jetauto@<ROBOT_IP>:~/capture_frames.py
-scp team2_manual_arm_wasd.py team2_clothes_sorter.py team2_floor_grid_calibration.py jetauto@<ROBOT_IP>:/home/jetauto/team2_ws/scripts/
+scp tools/capture_frames.py jetauto@<ROBOT_IP>:~/capture_frames.py
+scp scripts/team2_manual_arm_wasd.py archive/team2_clothes_sorter.py tools/team2_floor_grid_calibration.py jetauto@<ROBOT_IP>:/home/jetauto/team2_ws/scripts/
 ```
 
 Verify the SD card (`/media/jetauto/*`) is mounted and writable (`~7.8 GB` free) so `capture_frames.py` does not fall back to the 98%-full root partition (`/`):

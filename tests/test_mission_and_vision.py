@@ -15,8 +15,8 @@ import numpy as np
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 MISSION_SCRIPT = REPO / "team2_autonomous_mission" / "scripts" / "team2_mission.py"
-PICK_SCRIPT = REPO / "team2_garment_pick.py"
-BACKUP_SCRIPT = REPO / "team2_garment_macro_backup.py"
+PICK_SCRIPT = REPO / "scripts" / "team2_garment_pick.py"
+BACKUP_SCRIPT = REPO / "scripts" / "team2_garment_macro_backup.py"
 MANUAL_DIR = REPO / "dataset" / "manual"
 
 

@@ -25,7 +25,7 @@ $IP = "192.168.0.139"   # Replace with JetAuto's current IP
 cd D:\JOB\NTU\Projects\Class\Robotics\team2_clothes_sorting
 git pull origin main
 
-scp team2_garment_pick.py team2_garment_macro_backup.py team2_manual_arm_wasd.py team2_return_and_drop_basket.py jetauto@${IP}:/home/jetauto/team2_ws/scripts/
+scp scripts/team2_garment_pick.py scripts/team2_garment_macro_backup.py scripts/team2_manual_arm_wasd.py scripts/team2_return_and_drop_basket.py jetauto@${IP}:/home/jetauto/team2_ws/scripts/
 scp -r team2_autonomous_mission jetauto@${IP}:/home/jetauto/team2_ws/src/
 ssh -t jetauto@${IP} "zsh -c 'source ~/.zshrc; chmod +x ~/team2_ws/scripts/*.py ~/team2_ws/src/team2_autonomous_mission/scripts/team2_mission.py; cd ~/team2_ws && catkin_make'"
 ```

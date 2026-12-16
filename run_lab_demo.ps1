@@ -30,7 +30,11 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoWin = Split-Path -Parent $MyInvocation.MyCommand.Path
-$RepoWsl = "/mnt/d/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting"
+if ($RepoWin -match '^([A-Za-z]):\\(.*)$') {
+    $RepoWsl = "/mnt/$($Matches[1].ToLower())/$($Matches[2] -replace '\\', '/')"
+} else {
+    $RepoWsl = "/mnt/d/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting"
+}
 $StreamUrl = "http://${RobotIp}:8080/stream_viewer?topic=/team2_mission/image_result"
 
 function Format-Invariant {
@@ -53,10 +57,10 @@ function Invoke-SshCmd {
 function Start-RvizWindow {
     $wslScript = @"
 source /opt/ros/jazzy/setup.bash
-python3 $RepoWsl/wsl2_slam_rviz2_bridge.py --ip $RobotIp &
+python3 "$RepoWsl/tools/wsl2_slam_rviz2_bridge.py" --ip $RobotIp &
 BRIDGE_PID=`$!
 trap 'kill `$BRIDGE_PID 2>/dev/null || true' EXIT
-rviz2 -d $RepoWsl/jetauto_slam_ros2.rviz
+rviz2 -d "$RepoWsl/rviz/jetauto_slam_ros2.rviz"
 "@ -replace "`r`n", "`n"
     $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($wslScript))
     Start-Process powershell -ArgumentList @(
@@ -124,7 +128,7 @@ if ($Deploy) {
     Write-Host "[2/4] Deploying scripts and team2_autonomous_mission to $RobotIp..."
     Push-Location $RepoWin
     try {
-        & scp team2_garment_pick.py team2_garment_macro_backup.py team2_manual_arm_wasd.py team2_return_and_drop_basket.py "jetauto@${RobotIp}:/home/jetauto/team2_ws/scripts/"
+        & scp scripts/team2_garment_pick.py scripts/team2_garment_macro_backup.py scripts/team2_manual_arm_wasd.py scripts/team2_return_and_drop_basket.py "jetauto@${RobotIp}:/home/jetauto/team2_ws/scripts/"
         if ($LASTEXITCODE -ne 0) { throw "scp scripts failed" }
         & scp -r team2_autonomous_mission "jetauto@${RobotIp}:/home/jetauto/team2_ws/src/"
         if ($LASTEXITCODE -ne 0) { throw "scp team2_autonomous_mission failed" }

@@ -1,7 +1,14 @@
-# Python bytecode
+# Python & test caches
 __pycache__/
 *.py[cod]
 *$py.class
+.pytest_cache/
+
+# Runtime logs & Jetson-compiled TensorRT engines
+*.log
+full-log.txt
+*.engine
+*.engine.off
 
 # Raw lab phone photos & duplicate exports (34.8 MB)
 Photos/

@@ -8,18 +8,17 @@ NTU Robotics (`CSIE5047`) Team 2 codebase and field runbooks for the **Hiwonder 
 
 | Path | Purpose |
 | :--- | :--- |
-| `team2_garment_pick.py` | Standalone Orbbec + wrist closed-loop garment search, approach, grab (`z=3.0 cm`, `grip=700`), lift, and `J1=150` right carry. |
-| `team2_garment_macro_backup.py` | Interactive (`w/s/a/d`, `g` auto-nudge, `t`/`y`) and `--auto-approach` fallback pick controller. |
-| `team2_manual_arm_wasd.py` | Safe manual base WASD, joint nudges, and `t`/`y` 1-button pick/drop macros. |
-| `team2_return_and_drop_basket.py` | Return-and-drop sequence (`center -> stretch +30.4 cm -> open -> compact`). |
+| `scripts/` | JetAuto standalone ROS 1 scripts deployed to `~/team2_ws/scripts/`: `team2_garment_pick.py` (Orbbec + wrist closed-loop pick + TensorRT YOLO gate + ArUco range test), `team2_garment_macro_backup.py` (interactive/backup macro pick), `team2_manual_arm_wasd.py` (safe manual base WASD + `t`/`y` macros), `team2_return_and_drop_basket.py` (return-and-drop sequence). |
 | `team2_autonomous_mission/` | ROS 1 Catkin overlay (`auto`, `explore-pick`, `patrol-pick`, `finish-map`, `save`, `stop`, `maps`) with `safe_footprint_override.yaml` and split `slam_patrol` / `explore_only` launches. |
-| `run_lab_demo.ps1` | Windows one-command launcher: stops `start_app_node`, optionally deploys, starts `auto` on JetAuto, opens WSL2 RViz2 + bridge, and opens browser video. |
-| `wsl2_slam_rviz2_bridge.py` | ROS 1 (`rosbridge :9090`) to ROS 2 Jazzy (`rviz2`) live `/map`, `/scan`, `/tf`, `/odom` bridge. |
-| `jetauto_slam_ros2.rviz` | Preconfigured RViz2 layout (`Fixed Frame: map`). |
-| `tools/` | Calibration, dataset capture utilities (`capture_frames.py`, `laptop_dataset_recorder.py`), and offline vision/mission regression tests (`test_mission_and_vision.py`). |
-| `archive/` | Early prototypes (`team2_clothes_sorter.py`, `teammate_test/team2_garment_pick.py`). |
+| `run_lab_demo.ps1` | Windows one-command launcher: stops `start_app_node`, optionally deploys `scripts/` + `team2_autonomous_mission/`, starts `auto` on JetAuto, opens WSL2 RViz2 + bridge, and opens browser video. |
+| `tools/` | Laptop-side helpers: `wsl2_slam_rviz2_bridge.py` (`rosbridge :9090` -> ROS 2 Jazzy RViz2 relay), `laptop_dataset_recorder.py`, `capture_frames.py`, `team2_floor_grid_calibration.py`. |
+| `rviz/` | Preconfigured RViz2 layout (`jetauto_slam_ros2.rviz`, `Fixed Frame: map`, RobotModel + Baskets + PatrolPath). |
+| `jetauto_description/` | Hiwonder JetAuto Pro URDF and STL meshes used by RViz2 `RobotModel`. |
+| `tests/` | Offline unit & vision regression test suite (`test_mission_and_vision.py`). |
+| `models/` | Trained YOLOv5s garment detector ONNX weights (`garment_v2.onnx`, compiled to `garment.engine` on Jetson). |
 | `dataset/` | Offline regression test images (`23` files). |
-| `docs/` | Field guides, bring-up runbook, CLI reference, and lab session logs. |
+| `docs/` | Field guides, ArUco basket calibration, SLAM comparison, bring-up runbooks, CLI reference, and lab session logs. |
+| `archive/` | Early prototypes (`team2_clothes_sorter.py`, `teammate_test/team2_garment_pick.py`). |
 
 ---
 
@@ -48,7 +47,7 @@ Confirm `ERROR: Unable to communicate with master!` before launching `team2_miss
 
 ### 3. Deploy Scripts & Build `~/team2_ws`
 ```powershell
-scp team2_garment_pick.py team2_garment_macro_backup.py team2_manual_arm_wasd.py team2_return_and_drop_basket.py jetauto@<ROBOT_IP>:/home/jetauto/team2_ws/scripts/
+scp scripts/team2_garment_pick.py scripts/team2_garment_macro_backup.py scripts/team2_manual_arm_wasd.py scripts/team2_return_and_drop_basket.py jetauto@<ROBOT_IP>:/home/jetauto/team2_ws/scripts/
 scp -r team2_autonomous_mission jetauto@<ROBOT_IP>:/home/jetauto/team2_ws/src/
 ssh -t jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; chmod +x ~/team2_ws/scripts/*.py ~/team2_ws/src/team2_autonomous_mission/scripts/team2_mission.py; cd ~/team2_ws && catkin_make'"
 ```
@@ -97,10 +96,10 @@ ssh -t jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; roslaunch jetauto_slam slam.
 ssh -t jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; roslaunch jetauto_bringup rosbridge.launch'"
 
 # Terminal 3 (WSL2): ROS 1 -> ROS 2 bridge
-wsl -d Ubuntu-24.04 -- bash -lc "source /opt/ros/jazzy/setup.bash && python3 /mnt/d/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/wsl2_slam_rviz2_bridge.py --ip <ROBOT_IP>"
+wsl -d Ubuntu-24.04 -- bash -lc "source /opt/ros/jazzy/setup.bash && python3 /mnt/d/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/tools/wsl2_slam_rviz2_bridge.py --ip <ROBOT_IP>"
 
 # Terminal 4 (WSL2): RViz2
-wsl -d Ubuntu-24.04 -- bash -lc "source /opt/ros/jazzy/setup.bash && rviz2 -d /mnt/d/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/jetauto_slam_ros2.rviz"
+wsl -d Ubuntu-24.04 -- bash -lc "source /opt/ros/jazzy/setup.bash && rviz2 -d /mnt/d/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/rviz/jetauto_slam_ros2.rviz"
 
 # Save map for team2_mission.py
 ssh jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; mkdir -p ~/.ros/team2_mission && rosrun map_server map_saver -f /home/jetauto/.ros/team2_mission/monday_room1'"
@@ -114,8 +113,10 @@ ssh -t jetauto@<ROBOT_IP> "zsh -c 'source ~/.zshrc; source ~/team2_ws/devel/setu
 ## Documentation (`docs/`)
 
 - [TEAMMATE-COMMAND-GUIDE.md](docs/TEAMMATE-COMMAND-GUIDE.md) — Hotspot (`robot_413`), IP lookup, and step-by-step commands with explanations for teammates.
+- [ARUCO-BASKET-TEST-GUIDE.md](docs/ARUCO-BASKET-TEST-GUIDE.md) — ArUco basket marker setup (`ID 0` light / `ID 1` dark), stopping distance calibration, and moved-basket verification.
 - [START-HERE.md](docs/START-HERE.md) — Hardware status, onboarding, and safe WASD rules.
 - [2026-12-02-auto-map-patrol-pick-runbook.md](docs/2026-12-02-auto-map-patrol-pick-runbook.md) — Continuous `auto` map -> patrol -> pick workflow, vision reject tags, and Dec 2 field runbook.
+- [slam-architecture-and-backend-comparison.md](docs/slam-architecture-and-backend-comparison.md) — Gmapping architecture in `team2_mission.py` and CPU/GPU/USB comparison across `jetauto_slam` backends.
 - [monday-lab-test-plan-and-integrated-runbook.md](docs/monday-lab-test-plan-and-integrated-runbook.md) — Bring-up, Stages 1–5, and full CLI argument reference.
 - [slam-mapping-and-camera-streaming-guide.md](docs/slam-mapping-and-camera-streaming-guide.md) — Manual Gmapping SLAM, `web_video_server`, and map saving.
 - [manual-arm-wasd-and-dataset-capture-guide.md](docs/manual-arm-wasd-and-dataset-capture-guide.md) — Manual arm control, `t`/`y` macros, and dataset snapshots.

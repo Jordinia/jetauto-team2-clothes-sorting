@@ -47,7 +47,7 @@ cd D:\JOB\NTU\Projects\Class\Robotics\team2_clothes_sorting
 git pull origin main
 ```
 
-**Why:** Ensures your laptop has the latest `run_lab_demo.ps1`, `team2_mission.py`, and RViz2 config (`jetauto_slam_ros2.rviz`).
+**Why:** Ensures your laptop has the latest `run_lab_demo.ps1`, `team2_mission.py`, and RViz2 config (`rviz/jetauto_slam_ros2.rviz`).
 
 ---
 
@@ -71,7 +71,7 @@ Then deploy with `-Deploy` (Step 4). At mission start the terminal must print:
 - `OFF (no engine ...)`: the engine file is missing; detection is colour-only (old behaviour).
 - Crash on `import pycuda` / `import tensorrt`, or garments flicker out: fall back to colour-only by renaming the engine, then tell JC:
   `ssh jetauto@$IP "mv ~/team2_ws/garment.engine ~/team2_ws/garment.engine.off"`
-- `YOLO_CONF = 0.4` in `team2_garment_pick.py`: raise it if non-garments get boxed, lower it if garments flicker out.
+- `YOLO_CONF = 0.4` in `scripts/team2_garment_pick.py`: raise it if non-garments get boxed, lower it if garments flicker out.
 
 ---
 
@@ -88,7 +88,7 @@ Keep the arena floor empty until **`[AUTO] Phase 3: Entering looping patrol`** a
 **Why:** Does all five setup actions automatically:
 1. Stops the factory auto-start service (`start_app_node`), disables USB autosuspend, and verifies `/dev/lidar`, `/dev/rrc`, and `/dev/usb_cam`.
 2. Uploads the latest Python scripts and `team2_autonomous_mission` package via `scp`, runs `catkin_make`, and runs `--self-check` on the Jetson.
-3. Opens a second window launching WSL2 `rviz2` + `wsl2_slam_rviz2_bridge.py` (`PatrolPath` green, `ActivePlan` cyan, `/map`, `/scan`, `/tf`, `/odom`).
+3. Opens a second window launching WSL2 `rviz2` + `tools/wsl2_slam_rviz2_bridge.py` (`PatrolPath` green, `ActivePlan` cyan, `/map`, `/scan`, `/tf`, `/odom`).
 4. Waits until TCP port `8080` responds and opens `http://<ROBOT_IP>:8080/stream_viewer?topic=/team2_mission/image_result` in your browser.
 5. Starts `team2_mission.py auto arena_dec2 --rosbridge` in the current terminal (guard-pulls away from any starting wall, calibrates cameras on open floor, maps with `explore_lite`, loops patrol, picks clothes, delivers to home, drops, and resumes patrolling).
 
@@ -153,7 +153,7 @@ ssh jetauto@$IP "zsh -c 'source ~/.zshrc; rosnode list 2>&1'"
 ### 5.3 Upload Code, Build `~/team2_ws`, and Run Offline Checks
 
 ```powershell
-scp team2_garment_pick.py team2_garment_macro_backup.py team2_manual_arm_wasd.py team2_return_and_drop_basket.py jetauto@${IP}:/home/jetauto/team2_ws/scripts/
+scp scripts/team2_garment_pick.py scripts/team2_garment_macro_backup.py scripts/team2_manual_arm_wasd.py scripts/team2_return_and_drop_basket.py jetauto@${IP}:/home/jetauto/team2_ws/scripts/
 scp -r team2_autonomous_mission jetauto@${IP}:/home/jetauto/team2_ws/src/
 ssh -t jetauto@$IP "zsh -c 'source ~/.zshrc; chmod +x ~/team2_ws/scripts/*.py ~/team2_ws/src/team2_autonomous_mission/scripts/team2_mission.py; cd ~/team2_ws && catkin_make && python3 ~/team2_ws/scripts/team2_garment_pick.py --self-check && python3 ~/team2_ws/src/team2_autonomous_mission/scripts/team2_mission.py --self-check'"
 ```
@@ -185,7 +185,7 @@ http://<ROBOT_IP>:8080/stream_viewer?topic=/team2_mission/image_result
 ### 5.6 Watch Live Map, Scan & Patrol Paths (`Terminal 2 — WSL2`)
 
 ```powershell
-wsl -d Ubuntu-24.04 -- bash -lc "source /opt/ros/jazzy/setup.bash; python3 /mnt/d/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/wsl2_slam_rviz2_bridge.py --ip $IP & BRIDGE_PID=\$!; trap 'kill \$BRIDGE_PID 2>/dev/null || true' EXIT; rviz2 -d /mnt/d/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/jetauto_slam_ros2.rviz"
+wsl -d Ubuntu-24.04 -- bash -lc "source /opt/ros/jazzy/setup.bash; python3 /mnt/d/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/tools/wsl2_slam_rviz2_bridge.py --ip $IP & BRIDGE_PID=\$!; trap 'kill \$BRIDGE_PID 2>/dev/null || true' EXIT; rviz2 -d /mnt/d/JOB/NTU/Projects/Class/Robotics/team2_clothes_sorting/rviz/jetauto_slam_ros2.rviz"
 ```
 
 **Why:** Connects to `rosbridge` (`ws://<IP>:9090`), converts ROS 1 messages (`/map`, `/scan`, `/tf`, `/odom`, `/team2_mission/patrol_path`, `/move_base/GlobalPlanner/plan`) to ROS 2 Jazzy topics inside WSL2, and displays green patrol coverage + cyan active plans in RViz2 without needing native ROS 1 on Windows.

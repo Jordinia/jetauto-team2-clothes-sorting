@@ -46,6 +46,7 @@ def _load_team2_modules():
         Path("/home/jetauto/team2_ws/scripts"),
         here.parent,
         here.parent.parent,
+        here.parent.parent.parent / "scripts",
         here.parent.parent.parent,
     ]
     found_dir = None

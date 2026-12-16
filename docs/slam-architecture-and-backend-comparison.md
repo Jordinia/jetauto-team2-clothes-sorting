@@ -29,7 +29,7 @@ Because `gmapping` and `move_base` stay alive across all phases in `auto` mode, 
 
 ### 1.4 Saved-Map Reuse (`patrol-pick`) and Live Visualization
 - **`patrol-pick`:** Uses `team2_autonomous_mission/launch/patrol_and_pick.launch` (`load_map.launch` + `navigation_base.launch` with `amcl` and `move_base`). The mission publishes `--pose X Y YAW` to `/initialpose`, checks `/amcl_pose` covariance, and enters `_run_patrol_loop`.
-- **RViz2 bridge:** `wsl2_slam_rviz2_bridge.py` connects to `rosbridge_websocket` on port `9090` and relays `/map`, `/tf`, `/tf_static`, `/scan`, `/odom`, `/team2_mission/patrol_path`, `/move_base/GlobalPlanner/plan`, `/team2_mission/baskets`, and `/robot_description` (`jetauto_pro.urdf`) to ROS 2 Jazzy `rviz2` in WSL2.
+- **RViz2 bridge:** `tools/wsl2_slam_rviz2_bridge.py` connects to `rosbridge_websocket` on port `9090` and relays `/map`, `/tf`, `/tf_static`, `/scan`, `/odom`, `/team2_mission/patrol_path`, `/move_base/GlobalPlanner/plan`, `/team2_mission/baskets`, and `/robot_description` (`jetauto_description/jetauto_pro.urdf`) to ROS 2 Jazzy `rviz2` (`rviz/jetauto_slam_ros2.rviz`) in WSL2.
 
 ---
 
