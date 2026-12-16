@@ -96,10 +96,10 @@ WRIST_FLOOR_L_BAND = (95.0, 125.0)
 WRIST_POWER_LINE_HZ = 2  # 60 Hz AC mains (Taiwan classrooms)
 _WRIST_EXP_ATEXIT_REGISTERED = False
 
-NEAR_MM = 680           # outside Orbbec Astra Pro Plus 600 mm minimum depth range
+NEAR_MM = 520           # close depth guard during search
 NEAR_PIXELS = 400
 SCAN_MIN_M = 0.12
-SCAN_MAX_M = 0.32
+SCAN_MAX_M = 0.24
 SCAN_HITS = 5
 SCAN_STALE_S = 2.0
 
@@ -238,7 +238,20 @@ def _candidates(bgr, floor_px_or_lab, keep):
         floor_med = np.median(lab[floor_px_or_lab], axis=0)
     d = lab - floor_med
     light = d[..., 0] > LIGHT_DL
-    dark = (~light) & (((d[..., 0] < DARK_DL) & (lab[..., 0] < DARK_MAX_L)) | (np.hypot(d[..., 1], d[..., 2]) > COLOR_DC))
+    dc = np.hypot(d[..., 1], d[..., 2])
+    fa, fb = float(floor_med[1]) - 128.0, float(floor_med[2]) - 128.0
+    fnorm = math.hypot(fa, fb)
+    if fnorm > 4.0:
+        proj = (d[..., 1] * fa + d[..., 2] * fb) / fnorm
+        perp = np.abs(d[..., 1] * fb - d[..., 2] * fa) / fnorm
+        same_wood_hue = (
+            (proj > 0.0) & (perp < 16.0) & (lab[..., 0] >= DARK_MAX_L)
+            & (np.abs(d[..., 0]) < 45.0) & (lab[..., 1] <= 152.0) & (dc <= 38.0)
+        )
+        color_fg = (dc > COLOR_DC) & (~same_wood_hue)
+    else:
+        color_fg = dc > COLOR_DC
+    dark = (~light) & (((d[..., 0] < DARK_DL) & (lab[..., 0] < DARK_MAX_L)) | color_fg)
     grad = np.hypot(cv2.Sobel(lab[..., 0], cv2.CV_32F, 1, 0), cv2.Sobel(lab[..., 0], cv2.CV_32F, 0, 1))
     out = []
     for color, mask in (("dark", dark), ("light", light)):
@@ -318,10 +331,20 @@ def lock_wrist_exposure(value=WRIST_EXPOSURE, settle_s=0.45):
     return exp
 
 
-def autotune_wrist_exposure(get_bgr, initial=WRIST_EXPOSURE, max_steps=4, settle_s=0.35, first_settle_s=0.55, set_exposure_fn=None):
-    """Tune manual wrist `exposure_absolute` once on empty floor toward L*=[95..125], then keep locked."""
+def autotune_wrist_exposure(
+    get_bgr,
+    initial=WRIST_EXPOSURE,
+    max_steps=4,
+    settle_s=0.35,
+    first_settle_s=0.55,
+    set_exposure_fn=None,
+    cal_mask=None,
+    target_l=WRIST_FLOOR_L_TARGET,
+    band=WRIST_FLOOR_L_BAND,
+):
+    """Tune manual wrist `exposure_absolute` toward target floor L* band, then keep locked."""
     cur = clamp(initial, WRIST_EXPOSURE_MIN, WRIST_EXPOSURE_MAX)
-    cal_mask = None
+    mask = cal_mask
     floor_l = None
     for step in range(1, int(max_steps) + 1):
         if set_exposure_fn is not None:
@@ -337,10 +360,10 @@ def autotune_wrist_exposure(get_bgr, initial=WRIST_EXPOSURE, max_steps=4, settle
         if bgr is None:
             print("[EXPOSURE] WARNING: no wrist frame for autotune; keeping exposure_absolute=%d" % cur, flush=True)
             return cur
-        if cal_mask is None or cal_mask.shape[:2] != bgr.shape[:2]:
-            cal_mask = wrist_calibration_mask(bgr.shape[0], bgr.shape[1])
-        floor_l = float(compute_floor_lab(bgr, cal_mask)[0])
-        nxt, done = compute_next_wrist_exposure(cur, floor_l)
+        if mask is None or mask.shape[:2] != bgr.shape[:2]:
+            mask = wrist_calibration_mask(bgr.shape[0], bgr.shape[1])
+        floor_l = float(compute_floor_lab(bgr, mask)[0])
+        nxt, done = compute_next_wrist_exposure(cur, floor_l, target_l=target_l, band=band)
         if done or step >= int(max_steps):
             print(
                 "[EXPOSURE] Locked wrist exposure_absolute=%d (floor L*=%.1f, steps=%d)" % (cur, floor_l, step),
@@ -349,6 +372,89 @@ def autotune_wrist_exposure(get_bgr, initial=WRIST_EXPOSURE, max_steps=4, settle
             return cur
         cur = nxt
     return cur
+
+
+def classify_garment_light_dark(cloth_l, cloth_chroma, floor_l):
+    """Classify settled garment as `light` or `dark` using relative floor reflectance ratio + L*."""
+    cl = float(cloth_l)
+    cc = float(cloth_chroma)
+    fl = float(floor_l)
+    ratio = cl / max(fl, 25.0)
+    dl = cl - fl
+    if cl <= 72.0 or ratio <= 0.62:
+        return "dark"
+    if cl >= 165.0 or dl >= 28.0 or (ratio >= 0.80 and cl >= 88.0):
+        return "light"
+    if cl >= 120.0 and cc <= 32.0:
+        return "light"
+    return "dark"
+
+
+def verify_garment_color_pre_pick(bgr, g_w, current_exp=WRIST_EXPOSURE, get_bgr=None, set_exposure_fn=None):
+    """Re-check garment light/dark against local floor border (nudging exposure in dim/glare spots)."""
+    if bgr is None or g_w is None:
+        return None if g_w is None else g_w.get("color")
+    h, w = bgr.shape[:2]
+    bx, by, bw, bh = [int(v) for v in g_w["box"]]
+    local_floor_mask = np.zeros((h, w), bool)
+    local_floor_mask[int(0.15 * h):] = True
+    pad = 20
+    local_floor_mask[max(0, by - pad):min(h, by + bh + pad), max(0, bx - pad):min(w, bx + bw + pad)] = False
+    if local_floor_mask.sum() < 0.05 * h * w:
+        return g_w.get("color")
+
+    local_floor_lab = compute_floor_lab(bgr, local_floor_mask)
+    base_exp = int(current_exp) if current_exp else 0
+    used_exp = base_exp
+    if get_bgr is not None and base_exp > 0 and (local_floor_lab[0] < 115.0 or local_floor_lab[0] > 165.0):
+        used_exp = autotune_wrist_exposure(
+            get_bgr, initial=base_exp, max_steps=2, settle_s=0.30, first_settle_s=0.35,
+            set_exposure_fn=set_exposure_fn, cal_mask=local_floor_mask,
+            target_l=140.0, band=(120.0, 160.0),
+        )
+        bgr2 = get_bgr()
+        if bgr2 is not None and bgr2.shape[:2] == (h, w):
+            bgr = bgr2
+            local_floor_lab = compute_floor_lab(bgr, local_floor_mask)
+
+    lab = cv2.cvtColor(cv2.GaussianBlur(bgr, (5, 5), 0), cv2.COLOR_BGR2LAB).astype(np.float32)
+    x0, y0 = max(0, bx), max(0, by)
+    x1, y1 = min(w, bx + bw), min(h, by + bh)
+    crop = lab[y0:y1, x0:x1]
+    d_crop = crop - local_floor_lab
+    fg = (np.abs(d_crop[..., 0]) > 20.0) | (np.hypot(d_crop[..., 1], d_crop[..., 2]) > 18.0)
+    if fg.sum() >= 16:
+        px_lab = crop[fg]
+        # Exclude underside cast-shadow sliver (L<35) when brighter cloth makes up >=35% of fg
+        bright_cloth = px_lab[px_lab[:, 0] >= 65.0]
+        if bright_cloth.shape[0] >= 0.35 * px_lab.shape[0]:
+            no_shadow = px_lab[px_lab[:, 0] >= 35.0]
+            if no_shadow.shape[0] >= 16:
+                px_lab = no_shadow
+    else:
+        rx, ry = max(4, bw // 5), max(4, bh // 5)
+        cx_i, cy_i = int(round(g_w["cx"])), int(round(g_w["cy"]))
+        sub = lab[max(0, cy_i - ry):min(h, cy_i + ry + 1), max(0, cx_i - rx):min(w, cx_i + rx + 1)]
+        px_lab = sub.reshape(-1, 3) if sub.size else crop.reshape(-1, 3)
+    if px_lab.size == 0:
+        verified = g_w.get("color")
+    else:
+        med = np.median(px_lab, axis=0)
+        cloth_l = float(med[0])
+        cloth_chroma = math.hypot(float(med[1]) - 128.0, float(med[2]) - 128.0)
+        verified = classify_garment_light_dark(cloth_l, cloth_chroma, float(local_floor_lab[0]))
+        print(
+            "[PICK:color-check] init=%s -> verified=%s (cloth_L=%.0f, floor_L=%.0f, C=%.0f, exp=%d->%d)"
+            % (g_w.get("color"), verified, cloth_l, float(local_floor_lab[0]), cloth_chroma, base_exp, used_exp),
+            flush=True,
+        )
+
+    if used_exp != base_exp and base_exp > 0:
+        if set_exposure_fn is not None:
+            set_exposure_fn(base_exp)
+        else:
+            lock_wrist_exposure(base_exp, settle_s=0.25)
+    return verified
 
 
 def compute_floor_lab(bgr, mask):
@@ -476,7 +582,7 @@ def find_orbbec(bgr, depth_m=None, floor_lab=None, edge_margin=0, return_debug=F
     return (g, rejected) if return_debug else g
 
 
-def _select_top_garment_color(groups, h, w):
+def _select_top_garment_color(groups, h, w, lab=None):
     """Return `(color, group)` picking the top overlapping garment when light and dark are stacked."""
     if len(groups) == 1:
         return next(iter(groups.items()))
@@ -497,6 +603,29 @@ def _select_top_garment_color(groups, h, w):
             break
     if not touching:
         return max(groups.items(), key=lambda kv: sum(c[1][4] for c in kv[1]))
+    if "light" in masks and "dark" in masks:
+        m_dark = masks["dark"] > 0
+        m_light = masks["light"] > 0
+        dark_dist = float(cv2.distanceTransform(np.uint8(m_dark), cv2.DIST_L2, 5).max())
+        dark_area = int(m_dark.sum())
+        light_area = int(m_light.sum())
+        ys_d, xs_d = np.nonzero(m_dark)
+        if xs_d.size:
+            dw = int(xs_d.max() - xs_d.min() + 1)
+            dh = int(ys_d.max() - ys_d.min() + 1)
+            aspect_d = float(max(dw, dh)) / float(max(1, min(dw, dh)))
+            if dark_dist < 18.0 or (aspect_d >= 3.5 and dark_dist < 24.0 and dark_area < 0.25 * light_area):
+                return "light", groups["light"]
+        if lab is not None:
+            light_l = float(np.median(lab[..., 0][m_light]))
+            if light_l < 185.0:
+                grad = np.hypot(cv2.Sobel(lab[..., 0], cv2.CV_32F, 1, 0), cv2.Sobel(lab[..., 0], cv2.CV_32F, 0, 1))
+                rim_l = (cv2.dilate(np.uint8(m_light), k_rim) > 0) & (~m_light)
+                floor_rim_l = rim_l & (~(cv2.dilate(masks["dark"], k_touch) > 0))
+                if floor_rim_l.any() and int(floor_rim_l.sum()) >= 0.35 * max(1, int(rim_l.sum())):
+                    floor_edge = float(grad[floor_rim_l].mean())
+                    if floor_edge < 38.0:
+                        return "dark", groups["dark"]
     best_col = None
     best_score = -1.0
     for col in cols:
@@ -517,7 +646,7 @@ def _select_top_garment_color(groups, h, w):
     return best_col, groups[best_col]
 
 
-def find_wrist(bgr, floor_lab=None, min_y=WRIST_MIN_Y, lock_color=None):
+def find_wrist(bgr, floor_lab=None, min_y=WRIST_MIN_Y, lock_color=None, allow_yolo_fallback=False):
     """Detect garment in wrist RGB view and return its thickest point; lock_color = colour already locked on."""
     h, w = bgr.shape[:2]
     if floor_lab is not None:
@@ -529,37 +658,64 @@ def find_wrist(bgr, floor_lab=None, min_y=WRIST_MIN_Y, lock_color=None):
         ring[int(0.4 * h):, int(0.92 * w):] = True
         floor_ref = ring
 
-    lab, cands = _candidates(bgr, floor_ref, _yolo_keep(bgr, np.ones((h, w), bool)))
-    groups = {}
-    for c in cands:
-        x, y, bw, _, area = c[1]
-        if area < 0.01 * h * w:
-            continue
-        if lock_color is None:
-            # Searching: distant objects and glare-lit floor patches reach the top edge, so only lock on blobs below it.
-            if y <= 5 or c[2][1] < min_y or (y == 0 and (x == 0 or x + bw == w)):
+    def _collect_wrist_groups(cand_list):
+        out_groups = {}
+        for c in cand_list:
+            x, y, bw, _, area = c[1]
+            if area < 0.01 * h * w:
                 continue
-        elif c[3] != lock_color:
-            # Locked on: follow that colour only (it may now fill the frame), so floor shadows cannot steal the target.
-            continue
-        groups.setdefault(c[3], []).append(c)
+            if lock_color is None:
+                # Searching: distant objects and glare-lit floor patches reach the top edge, so only lock on blobs below it.
+                if y <= 5 or c[2][1] < min_y or (y == 0 and (x == 0 or x + bw == w)):
+                    continue
+            elif c[3] != lock_color:
+                # Locked on: follow that colour only (it may now fill the frame), so floor shadows cannot steal the target.
+                continue
+            out_groups.setdefault(c[3], []).append(c)
+        return out_groups
+
+    lab, cands = _candidates(bgr, floor_ref, _yolo_keep(bgr, np.ones((h, w), bool)))
+    groups = _collect_wrist_groups(cands)
+    if not groups and allow_yolo_fallback and lock_color is not None and GARMENT_DETECTOR is not None:
+        lab, cands = _candidates(bgr, floor_ref, np.ones((h, w), bool))
+        groups = _collect_wrist_groups(cands)
     if not groups:
         return None
     # Pick the top item when light/dark overlap in a pile; otherwise largest exposed area.
-    color, group = _select_top_garment_color(groups, h, w)
-    m = np.uint8(np.logical_or.reduce([c[0] for c in group]))
-    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((GRASP_BRIDGE, GRASP_BRIDGE), np.uint8))
+    color, group = _select_top_garment_color(groups, h, w, lab=lab)
+    m_raw = np.logical_or.reduce([c[0] for c in group])
+    m = cv2.morphologyEx(np.uint8(m_raw), cv2.MORPH_CLOSE, np.ones((GRASP_BRIDGE, GRASP_BRIDGE), np.uint8))
     n, labels, stats, _ = cv2.connectedComponentsWithStats(m)
     k = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-    m = labels == k
-    # Grasp the thickest point (body, not a sleeve). The frame border counts as an edge, so the target stays visible.
-    dist = cv2.distanceTransform(np.pad(np.uint8(m), 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+    m_comp = labels == k
+    m_cloth = m_comp & m_raw
+    if not m_cloth.any():
+        m_cloth = m_comp
+    # Grasp the thickest point on actual cloth pixels (never an empty concavity bridge).
+    dist = cv2.distanceTransform(np.pad(np.uint8(m_cloth), 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
     ys, xs = np.nonzero(dist >= dist.max() - 1.0)  # thick parts give a ridge of maxima: take its middle point
     i = int(np.argmin((xs - xs.mean()) ** 2 + (ys - ys.mean()) ** 2))
     gx, gy = float(xs[i]), float(ys[i])
     if gy < min_y:  # distant object hugging the top edge
         return None
-    return _describe(lab, (m, tuple(int(v) for v in stats[k]), (gx, gy), color, max(c[4] for c in group)))
+    ys_c, xs_c = np.nonzero(m_cloth)
+    x0, y0 = int(xs_c.min()), int(ys_c.min())
+    bbox = (x0, y0, int(xs_c.max() - x0 + 1), int(ys_c.max() - y0 + 1), int(m_cloth.sum()))
+    return _describe(lab, (m_cloth, bbox, (gx, gy), color, max(c[4] for c in group)))
+
+
+def compute_orbbec_approach_cmd(bearing_rad, prev_bearing=None):
+    """Compute smooth, oscillation-damped `(vx, wz)` from Orbbec target bearing (rad)."""
+    b = float(bearing_rad)
+    if abs(b) <= math.radians(4.0):
+        return float(DRIVE_SPEED), 0.0
+    k_w = 0.85
+    if prev_bearing is not None and (float(prev_bearing) * b < 0.0) and abs(float(prev_bearing)) > math.radians(4.0):
+        k_w *= 0.55
+    if abs(b) > math.radians(16.0):
+        return 0.0, math.copysign(max(0.15, min(0.22, k_w * abs(b))), b)
+    wz = max(-0.18, min(0.18, k_w * b))
+    return float(DRIVE_SPEED), float(wz)
 
 
 def compute_wrist_approach_cmd(cx, cy, stop_x, stop_y, tol_x, tol_y):
@@ -581,7 +737,19 @@ def compute_wrist_approach_mecanum_vy(err_x, tol_x):
     ex = float(err_x)
     if abs(ex) <= float(tol_x) or abs(ex) > 75.0:
         return 0.0
-    return math.copysign(max(0.05, min(0.09, 0.0012 * abs(ex))), ex)
+    return math.copysign(max(0.07, min(0.10, 0.0014 * abs(ex))), ex)
+
+
+def compute_wrist_fine_pulse(err_x, err_y, tol_x, tol_y, flip_scale=1.0, fine_x=75.0, fine_y=60.0):
+    """Return `(use_pulse, pulse_s, settle_s)` for fine-zone pulse-and-settle visual servoing."""
+    ax, ay = abs(float(err_x)), abs(float(err_y))
+    if ax <= float(tol_x) and ay <= float(tol_y):
+        return False, 0.0, 0.0
+    if ax <= float(fine_x) and ay <= float(fine_y):
+        norm = max(ax / max(1.0, float(fine_x)), ay / max(1.0, float(fine_y)))
+        pulse_s = max(0.14, min(0.34, (0.16 + 0.16 * norm) * float(flip_scale)))
+        return True, float(pulse_s), 0.22
+    return False, 0.0, 0.0
 
 
 def compute_basket_strafe_vy(marker_yaw, align_yaw_rad=math.radians(12.0)):

@@ -203,6 +203,41 @@ def _angle_diff(a, b):
     return math.atan2(math.sin(a - b), math.cos(a - b))
 
 
+def build_peek_yaw_steps(rel_yaw=None, step_deg=32.0):
+    """Build relative yaw increments (rad) covering 360 deg, aiming at `rel_yaw` first if given."""
+    step_rad = math.radians(max(10.0, float(step_deg)))
+    n_steps = max(1, int(math.ceil((2.0 * math.pi) / step_rad)))
+    uniform = (2.0 * math.pi) / float(n_steps)
+    if rel_yaw is None:
+        return [uniform] * n_steps
+    first = _angle_diff(float(rel_yaw), 0.0)
+    if abs(first) <= math.radians(15.0):
+        return [uniform] * n_steps
+    sweep_dir = 1.0 if first >= 0.0 else -1.0
+    return [first] + [sweep_dir * uniform] * n_steps
+
+
+def compute_search_lost_cmd(lost_s, last_bearing=0.0, front_clear=True, all_clear=True):
+    """Return `(vx, wz, give_up, label)` for active recovery when Orbbec loses the garment."""
+    t = float(lost_s)
+    b = float(last_bearing)
+    if t < 0.6:
+        return 0.0, 0.0, False, "lost pause"
+    if t < 2.2:
+        if not front_clear:
+            return 0.0, 0.0, False, "recover blocked"
+        wz = max(-0.20, min(0.20, 0.7 * b)) if abs(b) > 0.08 else 0.0
+        return 0.07, wz, False, "recover creep"
+    dir_sign = 1.0 if b >= 0.0 else -1.0
+    if t < 4.2:
+        return 0.0, (0.28 * dir_sign if all_clear else 0.0), False, "recover peek 1"
+    if t < 7.2:
+        return 0.0, (-0.28 * dir_sign if all_clear else 0.0), False, "recover peek 2"
+    if t < 7.5:
+        return 0.0, 0.0, False, "lost settle"
+    return 0.0, 0.0, True, "lost timeout"
+
+
 def compute_base_scan_clearances(ranges, angle_min, angle_increment, range_min, lidar_tf, scan_min_m=0.12, scan_max_m=0.32):
     """Project `LaserScan` into `base_footprint` via `lidar_tf`, returning front/back/all clearances and safest open angle."""
     arr = np.asarray(ranges, dtype=np.float32)
@@ -873,25 +908,28 @@ def _run_approach_and_pick(
             cmd_pub.publish(Twist())
             time.sleep(0.03)
 
-    def obstacle_active(vx):
-        if state["near"] > gp.NEAR_PIXELS and vx > 0.0:
-            return True
-        if (time.time() - state["scan_ts"]) < gp.SCAN_STALE_S and state["scan_blocked"] and vx > 0.0:
+    def obstacle_active(vx, allow_near_depth=True):
+        scan_fresh = (time.time() - state["scan_ts"]) < gp.SCAN_STALE_S
+        if allow_near_depth or not scan_fresh:
+            if state["near"] > gp.NEAR_PIXELS and vx > 0.0:
+                return True
+        if scan_fresh and state["scan_blocked"] and vx > 0.0:
             return True
         return False
 
-    def drive(vx=0.0, wz=0.0, vy=0.0):
+    def drive(vx=0.0, wz=0.0, vy=0.0, allow_near_depth=True):
         if args.no_drive_pick:
-            return
+            return True
         t = Twist()
-        if obstacle_active(vx):
+        if obstacle_active(vx, allow_near_depth=allow_near_depth):
             cmd_pub.publish(t)
-            return
+            return False
         t.linear.x = float(vx)
         if hasattr(t.linear, "y"):
             t.linear.y = float(vy)
         t.angular.z = float(wz)
         cmd_pub.publish(t)
+        return True
 
     stop_wheels()
     phase = start_phase if start_phase in ("search", "grab") else "search"
@@ -903,8 +941,19 @@ def _run_approach_and_pick(
     wrist_lost = 0
     last_color = None
     last_bsk_scan = 0.0
-    nudge_cmd = (0.0, 0.0, 0.0)
-    nudge_until = (0.0, 0.0)  # (stop moving at, next decision at)
+    last_wrist_tok = None
+    prev_err_x = 0.0
+    prev_err_y = 0.0
+    flip_scale = 1.0
+    stiction_scale = 1.0
+    pulsed_last = False
+    wait_until = 0.0
+    search_lost_t0 = None
+    last_bearing = 0.0
+    last_orb_tok = None
+    prev_orb_bearing = None
+    ema_cx = None
+    ema_cy = None
 
     while not rospy.is_shutdown():
         loop_t = time.time()
@@ -934,9 +983,22 @@ def _run_approach_and_pick(
         g_w = gp.find_wrist(
             wrist, floor_lab=wrist_floor_lab, min_y=gp.WRIST_MIN_Y,
             lock_color=(last_color if phase == "grab" else None),
+            allow_yolo_fallback=False,
         )
+        if g_w is not None and tf_edges is not None and tf_lock is not None:
+            with tf_lock:
+                tf_cur_w = _resolve_tf_chain(tf_edges, "map", "base_footprint")
+            if tf_cur_w is not None:
+                ryaw_w = tf_to_yaw(tf_cur_w)
+                wx = tf_cur_w[0] + 0.25 * math.cos(ryaw_w)
+                wy = tf_cur_w[1] + 0.25 * math.sin(ryaw_w)
+                if drop_zones is not None and any(math.hypot(wx - dx, wy - dy) <= drop_zones[1] for dx, dy in drop_zones[0]):
+                    g_w = None
+                elif basket_reg is not None and basket_reg.is_near_basket(wx, wy, radius_m=getattr(args, "basket_exclude_radius", 0.55)):
+                    g_w = None
         if g_w is not None:
             last_color = g_w["color"]
+            search_lost_t0 = None
         wrist_hits = wrist_hits + 1 if g_w is not None else 0
         g_o = None
         orb_rej = []
@@ -949,6 +1011,15 @@ def _run_approach_and_pick(
                 t0 = time.time()
                 settle_hits = 0
                 wrist_lost = 0
+                last_wrist_tok = None
+                prev_err_x = 0.0
+                prev_err_y = 0.0
+                flip_scale = 1.0
+                stiction_scale = 1.0
+                pulsed_last = False
+                wait_until = 0.0
+                ema_cx = None
+                ema_cy = None
             else:
                 g_o, orb_rej = gp.find_orbbec(orb, depth, floor_lab=orb_floor_lab, edge_margin=6, return_debug=True)
                 if g_o is not None and arena_ctx is not None and g_o.get("ahead_m") is not None:
@@ -974,97 +1045,196 @@ def _run_approach_and_pick(
                                 g_o = None
                 if g_o is not None:
                     b = g_o["bearing"]
+                    o_tok = _frame_token(orb_m)
+                    last_bearing = float(b)
+                    search_lost_t0 = None
                     last_orb = (g_o, time.time())
-                    if abs(b) > gp.TURN_FIRST:
+                    orb_cmd_fn = getattr(gp, "compute_orbbec_approach_cmd", None)
+                    if orb_cmd_fn is not None:
+                        ovx, owz = orb_cmd_fn(b, prev_bearing=prev_orb_bearing)
+                        drive(ovx, owz)
+                    elif abs(b) > gp.TURN_FIRST:
                         drive(0.0, math.copysign(max(0.18, min(0.40, 1.5 * abs(b))), b))
                     else:
                         drive(gp.DRIVE_SPEED, 1.5 * b)
+                    if last_orb_tok is None or o_tok != last_orb_tok:
+                        prev_orb_bearing = float(b)
+                        last_orb_tok = o_tok
                     note = "approach orbbec bearing=%+.0f deg" % math.degrees(b)
                 elif (
                     last_orb
-                    and (last_orb[0]["box"][1] + last_orb[0]["box"][3]) >= gp.ORB_ROBOT_BOX[1] - 5
+                    and (
+                        (last_orb[0]["box"][1] + last_orb[0]["box"][3]) >= gp.ORB_ROBOT_BOX[1] - 45
+                        or (last_orb[0].get("ahead_m") is not None and last_orb[0]["ahead_m"] <= 0.95)
+                    )
                     and (time.time() - last_orb[1]) < gp.BLIND_S
                 ):
-                    drive(gp.BLIND_SPEED, 0.0)
+                    search_lost_t0 = None
+                    dt_blind = time.time() - last_orb[1]
+                    wz_blind = max(-0.22, min(0.22, 0.8 * last_bearing)) if dt_blind < 1.5 else 0.0
+                    drive(gp.BLIND_SPEED, wz_blind)
                     note = "creeping below Orbbec view"
                 else:
-                    drive(0.0, 0.0)
-                    note = "lost garment during approach"
+                    if search_lost_t0 is None:
+                        search_lost_t0 = time.monotonic()
+                    lost_s = time.monotonic() - search_lost_t0
+                    front_clear = not obstacle_active(0.07)
+                    all_clear = float(state.get("all_min_m", 0.0)) >= 0.22
+                    rvx, rwz, give_up, rlbl = compute_search_lost_cmd(
+                        lost_s, last_bearing=last_bearing, front_clear=front_clear, all_clear=all_clear
+                    )
+                    if give_up and not args.no_drive_pick:
+                        stop_wheels()
+                        return False, None
+                    drive(rvx, rwz)
+                    note = "%s (%.1fs)" % (rlbl, lost_s)
                 if (time.time() - t0) > max_search_s and not args.no_drive_pick:
                     stop_wheels()
                     return False, None
         else:
-            if time.time() < nudge_until[1]:
-                # ponytail: left/right fixes are nudge-then-look. Camera + detection + base lag (~0.3 s) made continuous
-                # correction at the stiction-floor speed overshoot the +-tol_x box and swing side to side.
-                moving = time.time() < nudge_until[0]
-                drive(*(nudge_cmd if moving else (0.0, 0.0, 0.0)))
-                note = "wrist nudge" if moving else "wrist look (waiting for frame after stop)"
-            elif g_w is None:
-                settle_hits = 0
-                wrist_lost += 1
-                if start_phase == "grab" and wrist_lost <= 6 and state.get("back_min_m", 99.0) >= 0.30 and not args.no_drive_pick:
-                    drive(-0.08, 0.0)
-                    note = "wrist peek back (%d/6)" % wrist_lost
-                else:
-                    drive(0.0, 0.0)
-                    note = "wrist lost (%d/%d)" % (wrist_lost, gp.WRIST_LOST_LIMIT)
-                if wrist_lost >= gp.WRIST_LOST_LIMIT:
-                    stop_wheels()
-                    return False, None
+            w_tok = _frame_token(wri_m)
+            now_m = time.monotonic()
+            if now_m < wait_until or (last_wrist_tok is not None and w_tok == last_wrist_tok):
+                drive(0.0, 0.0)
+                note = "wrist settling..."
             else:
-                wrist_lost = 0
-                vx, wz, settled = gp.compute_wrist_approach_cmd(
-                    g_w["cx"], g_w["cy"], stop_px[0], stop_px[1], args.tol_x, args.tol_y
-                )
-                err_x = g_w["cx"] - stop_px[0]
-                err_y = g_w["cy"] - stop_px[1]
-                if settled:
-                    settle_hits += 1
-                    drive(0.0, 0.0)
-                    note = "settled (%+.0f,%+.0f) %d/%d" % (err_x, err_y, settle_hits, gp.SETTLE_HITS)
-                    if not args.no_drive_pick and settle_hits >= gp.SETTLE_HITS:
+                last_wrist_tok = w_tok
+                if g_w is None:
+                    settle_hits = 0
+                    ema_cx = None
+                    ema_cy = None
+                    wrist_lost += 1
+                    back_ok = state.get("back_min_m", 99.0) >= 0.30
+                    if back_ok and arena_ctx is not None:
+                        a_mask, ox, oy, a_res, tf_e, tf_l = arena_ctx
+                        with tf_l:
+                            tf_b = _resolve_tf_chain(tf_e, "map", "base_footprint")
+                        if tf_b is not None:
+                            back_ok = safe_backoff_distance(
+                                a_mask, ox, oy, a_res, tf_b[0], tf_b[1], tf_to_yaw(tf_b), 0.15
+                            ) >= 0.10
+                    if start_phase == "grab" and wrist_lost <= 3 and back_ok and not args.no_drive_pick:
+                        drive(-0.08, 0.0)
+                        note = "wrist peek back (%d/3)" % wrist_lost
+                    else:
+                        drive(0.0, 0.0)
+                        note = "wrist lost (%d/%d)" % (wrist_lost, gp.WRIST_LOST_LIMIT)
+                    if wrist_lost >= gp.WRIST_LOST_LIMIT:
                         stop_wheels()
-                        if args.pick_mode == "macro-t":
-                            ok_m = gmb.macro_take_and_carry_right(rospy, joints_pub, grip_pulse, 2)
-                            return bool(ok_m), (last_color if ok_m else None)
-                        back_m = float(args.back_off)
-                        if back_m > 0.0:
-                            if arena_ctx is not None:
-                                a_mask, ox, oy, a_res, tf_edges, tf_lock = arena_ctx
-                                with tf_lock:
-                                    tf_cur = _resolve_tf_chain(tf_edges, "map", "base_footprint")
-                                if tf_cur is not None:
-                                    back_m = safe_backoff_distance(
-                                        a_mask, ox, oy, a_res, tf_cur[0], tf_cur[1], tf_to_yaw(tf_cur), back_m
-                                    )
-                                else:
-                                    back_m = min(back_m, max(0.0, float(state.get("back_min_m", 0.40)) - 0.25))
-                            else:
-                                back_m = min(back_m, max(0.0, float(state.get("back_min_m", 0.40)) - 0.25))
-                            print("[PICK:grab] Post-grip back-off=%.2fm (requested=%.2fm)" % (back_m, args.back_off), flush=True)
-                        ok_g = gp.execute_grab_sequence(
-                            rospy, joints_pub, pick_pose, carry_pose, grip_pulse, 2,
-                            sort_color=last_color, cmd_pub=cmd_pub, back_m=back_m,
-                        )
-                        return bool(ok_g), (last_color if ok_g else None)
-                    if args.no_drive_pick and settle_hits >= gp.SETTLE_HITS:
-                        print("[NO-DRIVE-PICK] Settled cleanly inside stop box.", flush=True)
                         return False, None
                 else:
-                    settle_hits = 0
-                    vy = 0.0
-                    vy_fn = getattr(gp, "compute_wrist_approach_mecanum_vy", None)
-                    if vy_fn is not None and float(state.get("all_min_m", 0.0)) >= 0.30:
-                        vy_cand = float(vy_fn(stop_px[0] - g_w["cx"], args.tol_x))
-                        if abs(vy_cand) > 0.0:
-                            vy = vy_cand
-                            wz = 0.0
-                    drive(vx, wz, vy=vy)
-                    if wz != 0.0 or vy != 0.0:
-                        nudge_cmd = (vx, wz, vy)
-                        nudge_until = (time.time() + gp.WRIST_NUDGE_S, time.time() + gp.WRIST_NUDGE_S + gp.WRIST_LOOK_S)
-                    note = "wrist approach err=(%+.0f,%+.0f)" % (err_x, err_y)
+                    wrist_lost = 0
+                    raw_cx, raw_cy = float(g_w["cx"]), float(g_w["cy"])
+                    if ema_cx is None or math.hypot(raw_cx - ema_cx, raw_cy - ema_cy) > 90.0:
+                        ema_cx, ema_cy = raw_cx, raw_cy
+                    else:
+                        ema_cx = 0.55 * raw_cx + 0.45 * ema_cx
+                        ema_cy = 0.55 * raw_cy + 0.45 * ema_cy
+                    eff_tol_x = args.tol_x + (6 if settle_hits > 0 else 0)
+                    eff_tol_y = args.tol_y + (6 if settle_hits > 0 else 0)
+                    vx, wz, settled = gp.compute_wrist_approach_cmd(
+                        ema_cx, ema_cy, stop_px[0], stop_px[1], eff_tol_x, eff_tol_y
+                    )
+                    err_x = ema_cx - stop_px[0]
+                    err_y = ema_cy - stop_px[1]
+                    if settled:
+                        settle_hits += 1
+                        stiction_scale = 1.0
+                        pulsed_last = False
+                        drive(0.0, 0.0, allow_near_depth=False)
+                        note = "settled (%+.0f,%+.0f) %d/%d" % (err_x, err_y, settle_hits, gp.SETTLE_HITS)
+                        if not args.no_drive_pick and settle_hits >= gp.SETTLE_HITS:
+                            stop_wheels()
+                            verify_fn = getattr(gp, "verify_garment_color_pre_pick", None)
+                            if verify_fn is not None:
+                                def _get_wrist_bgr_pick():
+                                    with latest_lock:
+                                        w_cur = latest.get(gp.WRIST)
+                                    return None if w_cur is None else gp.ros_image_to_bgr(w_cur)
+                                last_color = verify_fn(
+                                    wrist, g_w, current_exp=getattr(args, "_locked_wrist_exp", gp.WRIST_EXPOSURE),
+                                    get_bgr=_get_wrist_bgr_pick,
+                                ) or last_color
+                            if args.pick_mode == "macro-t":
+                                ok_m = gmb.macro_take_and_carry_right(rospy, joints_pub, grip_pulse, 2)
+                                return bool(ok_m), (last_color if ok_m else None)
+                            back_m = float(args.back_off)
+                            if back_m > 0.0:
+                                if arena_ctx is not None:
+                                    a_mask, ox, oy, a_res, tf_edges, tf_lock = arena_ctx
+                                    with tf_lock:
+                                        tf_cur = _resolve_tf_chain(tf_edges, "map", "base_footprint")
+                                    if tf_cur is not None:
+                                        back_m = safe_backoff_distance(
+                                            a_mask, ox, oy, a_res, tf_cur[0], tf_cur[1], tf_to_yaw(tf_cur), back_m
+                                        )
+                                    else:
+                                        back_m = min(back_m, max(0.0, float(state.get("back_min_m", 0.40)) - 0.25))
+                                else:
+                                    back_m = min(back_m, max(0.0, float(state.get("back_min_m", 0.40)) - 0.25))
+                                print("[PICK:grab] Post-grip back-off=%.2fm (requested=%.2fm)" % (back_m, args.back_off), flush=True)
+                            ok_g = gp.execute_grab_sequence(
+                                rospy, joints_pub, pick_pose, carry_pose, grip_pulse, 2,
+                                sort_color=last_color, cmd_pub=cmd_pub, back_m=back_m,
+                            )
+                            return bool(ok_g), (last_color if ok_g else None)
+                        if args.no_drive_pick and settle_hits >= gp.SETTLE_HITS:
+                            print("[NO-DRIVE-PICK] Settled cleanly inside stop box.", flush=True)
+                            return False, None
+                    else:
+                        settle_hits = 0
+                        vy = 0.0
+                        vy_fn = getattr(gp, "compute_wrist_approach_mecanum_vy", None)
+                        if vy_fn is not None and float(state.get("all_min_m", 0.0)) >= 0.30:
+                            vy_cand = float(vy_fn(stop_px[0] - ema_cx, eff_tol_x))
+                            if abs(vy_cand) > 0.0:
+                                vy = vy_cand
+                                wz = 0.0
+                        if pulsed_last:
+                            moved_px = math.hypot(err_x - prev_err_x, err_y - prev_err_y)
+                            if moved_px < 5.0 and not obstacle_active(vx, allow_near_depth=False):
+                                stiction_scale = min(1.8, stiction_scale * 1.25)
+                            elif moved_px >= 5.0:
+                                stiction_scale = 1.0
+                        if (prev_err_x * err_x < 0.0 and abs(prev_err_x) > args.tol_x) or (
+                            prev_err_y * err_y < 0.0 and abs(prev_err_y) > args.tol_y
+                        ):
+                            flip_scale = max(0.45, flip_scale * 0.65)
+                        else:
+                            flip_scale = min(1.0, flip_scale * 1.15)
+                        prev_err_x, prev_err_y = err_x, err_y
+                        pulse_fn = getattr(gp, "compute_wrist_fine_pulse", None)
+                        use_pulse, pulse_s, settle_s = (
+                            pulse_fn(err_x, err_y, args.tol_x, args.tol_y, flip_scale=flip_scale * stiction_scale)
+                            if pulse_fn is not None
+                            else (False, 0.0, 0.0)
+                        )
+                        if use_pulse and not args.no_drive_pick:
+                            p_end = time.monotonic() + pulse_s
+                            blocked_pulse = False
+                            while time.monotonic() < p_end and not rospy.is_shutdown():
+                                if not drive(vx, wz, vy=vy, allow_near_depth=False):
+                                    blocked_pulse = True
+                                    break
+                                time.sleep(0.03)
+                            for _ in range(3):
+                                cmd_pub.publish(Twist())
+                                time.sleep(0.02)
+                            pulsed_last = not blocked_pulse
+                            wait_until = time.monotonic() + settle_s
+                            with latest_lock:
+                                cur_wri_m = latest.get(gp.WRIST)
+                            if cur_wri_m is not None:
+                                last_wrist_tok = _frame_token(cur_wri_m)
+                            note = "wrist pulse %.0fms err=(%+.0f,%+.0f)%s" % (
+                                pulse_s * 1000.0, err_x, err_y, " [WALL BLOCKED]" if blocked_pulse else "",
+                            )
+                        else:
+                            pulsed_last = False
+                            ok_drv = drive(vx, wz, vy=vy, allow_near_depth=False)
+                            note = "wrist approach err=(%+.0f,%+.0f)%s" % (
+                                err_x, err_y, "" if ok_drv else " [WALL BLOCKED]",
+                            )
             if (time.time() - t0) > gp.GRAB_TIMEOUT_S and not args.no_drive_pick:
                 stop_wheels()
                 return False, None
@@ -1165,7 +1335,7 @@ def _deliver_to_basket(
         return None
 
     def scan_is_fresh():
-        return scan_time[0] > 0.0 and (time.monotonic() - scan_time[0]) <= 2.0
+        return scan_time[0] > 0.0 and (time.monotonic() - scan_time[0]) <= 3.5
 
     def reverse_is_clear():
         if not scan_is_fresh():
@@ -1185,7 +1355,7 @@ def _deliver_to_basket(
         return True
 
     def turn_is_clear():
-        return scan_is_fresh() and float(state.get("all_min_m", 0.0)) >= 0.28
+        return scan_is_fresh() and float(state.get("all_min_m", 0.0)) >= 0.22
 
     def cancel_nav_and_stop():
         if client is not None:
@@ -1395,53 +1565,118 @@ def _deliver_to_basket(
         _publish_basket_markers(baskets_pub, rospy, basket_reg, staging_pose=None)
         return True
 
-    def peek_for_target(sweep_s=1.5):
-        t_end = time.monotonic() + 2.0
-        while time.monotonic() < t_end and not rospy.is_shutdown():
-            markers_v, _ = scan_tick("verify", "checking ID%d at staging" % target_id)
-            if find_target(markers_v) is not None:
-                return True
-            time.sleep(0.1)
-        for wz_dir in (0.30, -0.30):
-            if rospy.is_shutdown() or args.no_drive_pick or not turn_is_clear():
-                break
-            p_end = time.monotonic() + float(sweep_s)
-            while time.monotonic() < p_end and not rospy.is_shutdown():
+    def capture_sharp_frames(stage, note_text, n_frames=3, settle_s=0.25, timeout_s=1.0):
+        stop_wheels()
+        if settle_s > 0.0:
+            time.sleep(float(settle_s))
+        deadline = time.monotonic() + float(timeout_s)
+        last_tok = None
+        seen = 0
+        while seen < n_frames and time.monotonic() < deadline and not rospy.is_shutdown():
+            markers_c, tok_c = scan_tick(stage, note_text)
+            if tok_c is not None and tok_c != last_tok:
+                last_tok = tok_c
+                seen += 1
+            tm_c = find_target(markers_c)
+            if tm_c is not None:
+                return tm_c
+            time.sleep(0.05)
+        return None
+
+    def turn_by_rad(delta_rad, wz_mag=0.24):
+        target_abs = abs(float(delta_rad))
+        if target_abs < 1e-3 or rospy.is_shutdown() or args.no_drive_pick:
+            return True
+        if not turn_is_clear():
+            return False
+        wz = math.copysign(float(wz_mag), float(delta_rad))
+        with tf_lock:
+            tf0 = _resolve_tf_chain(tf_edges, "map", "base_footprint")
+        prev_yaw = tf_to_yaw(tf0) if tf0 is not None else None
+        turned = 0.0
+        t_start = time.monotonic()
+        fallback_end = t_start + target_abs / float(wz_mag)
+        max_end = fallback_end + 0.6
+        try:
+            while not rospy.is_shutdown():
                 if not turn_is_clear():
-                    stop_wheels()
+                    return False
+                now_t = time.monotonic()
+                if prev_yaw is not None:
+                    with tf_lock:
+                        tf_c = _resolve_tf_chain(tf_edges, "map", "base_footprint")
+                    if tf_c is not None:
+                        cur_yaw = tf_to_yaw(tf_c)
+                        turned += abs(_angle_diff(cur_yaw, prev_yaw))
+                        prev_yaw = cur_yaw
+                if turned >= target_abs - 0.05:
+                    break
+                if turned < 0.02 and now_t >= fallback_end:
+                    break
+                if now_t >= max_end:
                     break
                 tw = Twist()
-                tw.angular.z = wz_dir
+                tw.angular.z = wz
                 cmd_pub.publish(tw)
-                markers_p, _ = scan_tick("peek", "scanning for ID%d" % target_id)
-                if find_target(markers_p) is not None:
-                    stop_wheels()
-                    return True
-                time.sleep(0.08)
+                time.sleep(0.05)
+        finally:
             stop_wheels()
-        return False
+        return True
+
+    def peek_for_target(info=None):
+        det = capture_sharp_frames("verify", "checking ID%d at staging" % target_id, n_frames=3, settle_s=0.15)
+        if det is not None:
+            return det
+        if not turn_is_clear():
+            if reverse_is_clear() and not args.no_drive_pick:
+                t_rev = time.monotonic() + 1.2
+                while time.monotonic() < t_rev and not rospy.is_shutdown() and reverse_is_clear():
+                    tw = Twist()
+                    tw.linear.x = -0.10
+                    cmd_pub.publish(tw)
+                    time.sleep(0.05)
+                stop_wheels()
+                det = capture_sharp_frames("verify", "checking ID%d after step-back" % target_id, n_frames=3, settle_s=0.15)
+                if det is not None:
+                    return det
+            if not turn_is_clear():
+                print("[BASKET] peek blocked by clearance (all_min=%.2fm)" % float(state.get("all_min_m", 0.0)), flush=True)
+                return None
+
+        rel_yaw = None
+        if info is not None:
+            with tf_lock:
+                tf_now = _resolve_tf_chain(tf_edges, "map", "base_footprint")
+            if tf_now is not None:
+                rel_yaw = _angle_diff(math.atan2(info["y"] - tf_now[1], info["x"] - tf_now[0]), tf_to_yaw(tf_now))
+        steps = build_peek_yaw_steps(rel_yaw=rel_yaw, step_deg=32.0)
+        for idx_p, step_rad in enumerate(steps, 1):
+            if rospy.is_shutdown() or args.no_drive_pick or not turn_is_clear():
+                break
+            turn_by_rad(step_rad, wz_mag=0.24)
+            det = capture_sharp_frames("peek", "peek %d/%d ID%d" % (idx_p, len(steps), target_id), n_frames=3, settle_s=0.25)
+            if det is not None:
+                return det
+        return None
 
     def spin_360():
         if rospy.is_shutdown() or args.no_drive_pick or not turn_is_clear():
             return None
-        s_end = time.monotonic() + 12.0
-        while time.monotonic() < s_end and not rospy.is_shutdown():
-            if not turn_is_clear():
-                stop_wheels()
-                return None
-            tw = Twist()
-            tw.angular.z = 0.28
-            cmd_pub.publish(tw)
-            markers_s, _ = scan_tick("search-basket", "360 scan for ID%d" % target_id)
-            tm_det = find_target(markers_s)
-            if tm_det is not None:
-                stop_wheels()
-                return tm_det
-            time.sleep(0.08)
-        stop_wheels()
+        det = capture_sharp_frames("search-basket", "checking ID%d" % target_id, n_frames=2, settle_s=0.15)
+        if det is not None:
+            return det
+        steps = build_peek_yaw_steps(rel_yaw=None, step_deg=35.0)
+        for idx_s, step_rad in enumerate(steps, 1):
+            if rospy.is_shutdown() or not turn_is_clear():
+                break
+            turn_by_rad(step_rad, wz_mag=0.24)
+            det = capture_sharp_frames("search-basket", "360 scan %d/%d ID%d" % (idx_s, len(steps), target_id), n_frames=2, settle_s=0.25)
+            if det is not None:
+                return det
         return None
 
     cache_misses = 0
+    restaged_face = False
     for _attempt in range(4):
         if rospy.is_shutdown():
             return False
@@ -1488,7 +1723,14 @@ def _deliver_to_basket(
                     basket_reg.invalidate(target_id)
                     _publish_basket_markers(baskets_pub, rospy, basket_reg, staging_pose=None)
                     continue
-                if peek_for_target():
+                peek_det = peek_for_target(info=info)
+                if peek_det is not None:
+                    too_oblique = abs(peek_det.get("marker_yaw") or 0.0) > math.radians(getattr(args, "basket_max_yaw_deg", 35.0))
+                    reg_entry = basket_reg.get(target_id)
+                    if too_oblique and not restaged_face and reg_entry is not None and reg_entry.get("face"):
+                        restaged_face = True
+                        print("[BASKET] ID%d spotted obliquely during peek; re-staging in front of face..." % target_id, flush=True)
+                        continue
                     if align_and_check_dock():
                         return drop_and_clear()
                 cache_misses += 1
@@ -1547,7 +1789,7 @@ def _deliver_to_basket(
             hits = 0
             last_s_tok = None
             g_deadline = time.monotonic() + args.timeout
-            while not client.wait_for_result(rospy.Duration(0.08)):
+            while not client.wait_for_result(rospy.Duration(0.02)):
                 if not scan_is_fresh():
                     raise RuntimeError("LiDAR data stale during basket search")
                 markers_s, s_tok = scan_tick("search-basket", "searching ID%d (%s)" % (target_id, color))
@@ -1668,14 +1910,18 @@ def _run_patrol_loop(
     refresh_arena_from_live_map()
 
     if gp.GARMENT_DETECTOR is not None:
-        gate = TemporalGarmentGate(orb_hits_req=2, wri_hits_req=2, max_dx=95.0, max_dy=60.0, miss_grace=1)
+        gate = TemporalGarmentGate(orb_hits_req=1, wri_hits_req=1, max_dx=95.0, max_dy=60.0, miss_grace=1)
     else:
         gate = TemporalGarmentGate()
     cooldown_until = [0.0]
+    failed_pick_pose = [None]
     drop_exclusions = []
     drop_ctx = (drop_exclusions, args.drop_zone_radius)
     last_vis_log = [0.0]
     last_dep_warn = [0.0]
+    last_patrol_aruco = [0.0]
+    last_patrol_overlay = [0.0]
+    cached_patrol_markers = [[]]
     if cam_info_ctx is None:
         cam_info_ctx = {"K": None, "D": None}
 
@@ -1691,11 +1937,11 @@ def _run_patrol_loop(
         )
 
     def check_interrupt():
-        if args.no_pick or time.monotonic() < cooldown_until[0]:
-            if not args.no_pick:
-                transit_tick("cooldown", "cooldown")
+        if args.no_pick:
             return False
         now_m = time.monotonic()
+        in_cooldown = now_m < cooldown_until[0]
+        stage_lbl = "cooldown" if in_cooldown else "patrol"
         with latest_lock:
             orb_m = latest.get(gp.ORB_RGB)
             dep_m = latest.get(gp.ORB_DEPTH)
@@ -1721,36 +1967,25 @@ def _run_patrol_loop(
 
         with tf_lock:
             tf_cur = _resolve_tf_chain(tf_edges, "map", "base_footprint")
-        aruco_markers = gp.detect_aruco_markers(
-            orb, depth, camera_k=cam_info_ctx.get("K"), dist_coeffs=cam_info_ctx.get("D"),
-            marker_size_m=args.marker_size, target_ids=(0, 1),
-        )
-        if aruco_markers and basket_reg is not None and tf_cur is not None:
-            changed, events = basket_reg.update_from_detections(
-                aruco_markers, tf_cur[0], tf_cur[1], tf_to_yaw(tf_cur),
-                now_ts=now_m, frame_token=_frame_token(orb_m),
+        both_baskets = basket_reg is not None and 0 in basket_reg.baskets and 1 in basket_reg.baskets
+        if (not both_baskets) or (now_m - last_patrol_aruco[0]) >= 0.5:
+            aruco_markers = gp.detect_aruco_markers(
+                orb, depth, camera_k=cam_info_ctx.get("K"), dist_coeffs=cam_info_ctx.get("D"),
+                marker_size_m=args.marker_size, target_ids=(0, 1),
             )
-            for ev in events:
-                print("[BASKET] %s" % ev, flush=True)
-            if changed:
-                _publish_basket_markers(baskets_pub, rospy, basket_reg)
-
-        g_o, orb_rej = gp.find_orbbec(orb, depth, floor_lab=orb_floor_lab, edge_margin=6, return_debug=True)
-        if g_o is not None and g_o.get("ahead_m") is not None and tf_cur is not None:
-            ryaw = tf_to_yaw(tf_cur)
-            if not is_in_arena(nav_ctx["arena_mask"], nav_ctx["x0"], nav_ctx["y0"], nav_ctx["res"], tf_cur[0], tf_cur[1], ryaw, g_o["ahead_m"], g_o["bearing"]):
-                orb_rej.append((g_o["box"], "out-map"))
-                g_o = None
-            elif is_in_drop_zone(drop_exclusions, args.drop_zone_radius, tf_cur[0], tf_cur[1], ryaw, g_o["ahead_m"], g_o["bearing"]):
-                orb_rej.append((g_o["box"], "drop-zone"))
-                g_o = None
-            elif basket_reg is not None:
-                theta_o = ryaw + g_o["bearing"]
-                ox_w = tf_cur[0] + g_o["ahead_m"] * math.cos(theta_o)
-                oy_w = tf_cur[1] + g_o["ahead_m"] * math.sin(theta_o)
-                if basket_reg.is_near_basket(ox_w, oy_w, radius_m=args.basket_exclude_radius):
-                    orb_rej.append((g_o["box"], "basket"))
-                    g_o = None
+            cached_patrol_markers[0] = aruco_markers
+            last_patrol_aruco[0] = now_m
+            if aruco_markers and basket_reg is not None and tf_cur is not None:
+                changed, events = basket_reg.update_from_detections(
+                    aruco_markers, tf_cur[0], tf_cur[1], tf_to_yaw(tf_cur),
+                    now_ts=now_m, frame_token=_frame_token(orb_m),
+                )
+                for ev in events:
+                    print("[BASKET] %s" % ev, flush=True)
+                if changed:
+                    _publish_basket_markers(baskets_pub, rospy, basket_reg)
+        else:
+            aruco_markers = cached_patrol_markers[0]
 
         g_w = gp.find_wrist(wrist, floor_lab=wrist_floor_lab, min_y=gp.WRIST_MIN_Y)
         if g_w is not None and tf_cur is not None:
@@ -1761,9 +1996,35 @@ def _run_patrol_loop(
                 g_w = None
             elif basket_reg is not None and basket_reg.is_near_basket(wx, wy, radius_m=args.basket_exclude_radius):
                 g_w = None
-        if g_w is not None:
-            cmd_pub.publish(Twist())
+
+        if g_w is not None and gp.GARMENT_DETECTOR is not None:
+            g_o, orb_rej = None, []
+        else:
+            g_o, orb_rej = gp.find_orbbec(orb, depth, floor_lab=orb_floor_lab, edge_margin=6, return_debug=True)
+            if g_o is not None and g_o.get("ahead_m") is not None and tf_cur is not None:
+                ryaw = tf_to_yaw(tf_cur)
+                if not is_in_arena(nav_ctx["arena_mask"], nav_ctx["x0"], nav_ctx["y0"], nav_ctx["res"], tf_cur[0], tf_cur[1], ryaw, g_o["ahead_m"], g_o["bearing"]):
+                    orb_rej.append((g_o["box"], "out-map"))
+                    g_o = None
+                elif is_in_drop_zone(drop_exclusions, args.drop_zone_radius, tf_cur[0], tf_cur[1], ryaw, g_o["ahead_m"], g_o["bearing"]):
+                    orb_rej.append((g_o["box"], "drop-zone"))
+                    g_o = None
+                elif basket_reg is not None:
+                    theta_o = ryaw + g_o["bearing"]
+                    ox_w = tf_cur[0] + g_o["ahead_m"] * math.cos(theta_o)
+                    oy_w = tf_cur[1] + g_o["ahead_m"] * math.sin(theta_o)
+                    if basket_reg.is_near_basket(ox_w, oy_w, radius_m=args.basket_exclude_radius):
+                        orb_rej.append((g_o["box"], "basket"))
+                        g_o = None
         triggered = gate.update(g_o, g_w)
+        if triggered and in_cooldown and failed_pick_pose[0] is not None and tf_cur is not None:
+            if gate.last_source == "wrist" or (g_o is None and g_w is not None):
+                fx, fy = failed_pick_pose[0]
+                if math.hypot(tf_cur[0] - fx, tf_cur[1] - fy) < 0.25:
+                    triggered = False
+                    gate.reset()
+        if g_w is not None and (not in_cooldown or triggered):
+            cmd_pub.publish(Twist())
         if (now_m - last_vis_log[0]) >= 3.0:
             rej_tags = [r for _, r in orb_rej[:3]]
             print(
@@ -1777,16 +2038,56 @@ def _run_patrol_loop(
                 flush=True,
             )
             last_vis_log[0] = now_m
-        note = "patrol orb=%d/%d wri=%d/%d bsk=%s" % (
-            gate.orb_hits, gate.orb_hits_req, gate.wri_hits, gate.wri_hits_req,
+        note = "%s orb=%d/%d wri=%d/%d bsk=%s" % (
+            stage_lbl, gate.orb_hits, gate.orb_hits_req, gate.wri_hits, gate.wri_hits_req,
             len(basket_reg.baskets) if basket_reg is not None else 0,
         )
-        _publish_overlay(
-            cv2, debug_pub, Image, orb, wrist, g_o, g_w,
-            (gp.draw, "Orbbec [patrol]", gp.draw_rejects), "wrist [patrol]", note,
-            orb_rej=orb_rej, aruco_markers=aruco_markers, draw_aruco=gp.draw_aruco_markers,
-        )
+        if triggered or (now_m - last_patrol_overlay[0]) >= 0.25:
+            _publish_overlay(
+                cv2, debug_pub, Image, orb, wrist, g_o, g_w,
+                (gp.draw, "Orbbec [%s]" % stage_lbl, gp.draw_rejects), "wrist [%s]" % stage_lbl, note,
+                orb_rej=orb_rej, aruco_markers=aruco_markers, draw_aruco=gp.draw_aruco_markers,
+            )
+            last_patrol_overlay[0] = now_m
         return triggered
+
+    def post_drop_360_scan():
+        if args.no_pick or args.no_drive_pick or float(state.get("all_min_m", 0.0)) < 0.22:
+            return None
+        gate.reset()
+        cooldown_until[0] = 0.0
+        print("[PATROL-PICK] Post-drop 360 scan for nearby garments...", flush=True)
+        with tf_lock:
+            cur0 = _resolve_tf_chain(tf_edges, "map", "base_footprint")
+        prev_yaw = tf_to_yaw(cur0) if cur0 is not None else None
+        accum = 0.0
+        t_scan0 = time.monotonic()
+        try:
+            while not rospy.is_shutdown():
+                if (time.monotonic() - scan_time[0]) > 4.0:
+                    break
+                if float(state.get("all_min_m", 0.0)) < 0.22 or (time.monotonic() - t_scan0) >= 30.0:
+                    break
+                if check_interrupt():
+                    return gate.last_source or "orbbec"
+                if prev_yaw is not None:
+                    with tf_lock:
+                        cur_tf = _resolve_tf_chain(tf_edges, "map", "base_footprint")
+                    if cur_tf is not None:
+                        cyaw = tf_to_yaw(cur_tf)
+                        accum += abs(_angle_diff(cyaw, prev_yaw))
+                        prev_yaw = cyaw
+                        if accum >= 2.0 * math.pi:
+                            break
+                tw = Twist()
+                tw.angular.z = 0.22
+                cmd_pub.publish(tw)
+                time.sleep(0.05)
+        finally:
+            for _ in range(5):
+                cmd_pub.publish(Twist())
+                time.sleep(0.02)
+        return None
 
     cycle = 0
     while not rospy.is_shutdown() and (args.loops == 0 or cycle < args.loops):
@@ -1821,15 +2122,15 @@ def _run_patrol_loop(
             goal.target_pose.pose.orientation.w = math.cos(wyaw / 2.0)
             if not _safe_make_plan(plan_srv, client, rospy, start, goal.target_pose, 0.0):
                 continue
-            if time.monotonic() - scan_time[0] > 2.0:
+            if time.monotonic() - scan_time[0] > 4.0:
                 raise RuntimeError("LiDAR data stale")
 
             publish_patrol_path()
             client.send_goal(goal)
             g_deadline = time.monotonic() + args.timeout
             interrupted = False
-            while not client.wait_for_result(rospy.Duration(0.08)):
-                if time.monotonic() - scan_time[0] > 2.0:
+            while not client.wait_for_result(rospy.Duration(0.02)):
+                if time.monotonic() - scan_time[0] > 4.0:
                     raise RuntimeError("LiDAR data stale")
                 if check_interrupt():
                     trig_src = gate.last_source or "orbbec"
@@ -1842,90 +2143,106 @@ def _run_patrol_loop(
                     for _ in range(3):
                         cmd_pub.publish(Twist())
                         time.sleep(0.02)
-                    picked, picked_color = _run_approach_and_pick(
-                        args, gp, gmb, rospy, latest, latest_lock, joints_pub, cmd_pub, debug_pub, state,
-                        wrist_floor_lab, Image, Twist, orb_floor_lab=orb_floor_lab, arena_ctx=nav_ctx["arena_ctx"],
-                        search_timeout=args.pick_search_timeout, drop_zones=drop_ctx,
-                        start_phase=("grab" if trig_src == "wrist" else "search"),
-                        cam_info_ctx=cam_info_ctx, basket_reg=basket_reg, baskets_pub=baskets_pub,
-                        latest_ts=latest_ts, tf_edges=tf_edges, tf_lock=tf_lock,
-                    )
-                    print("[PATROL-PICK] Pick result=%s color=%s" % (picked, picked_color), flush=True)
                     post_cooldown = 2.5
-                    if picked:
-                        do_return, do_drop, do_continue = resolve_post_pick(
-                            args.command, args.return_after_pick, args.no_return_after_pick,
-                            args.no_drop, args.continue_after_pick, args.stop_after_pick,
+                    for _chain in range(8):
+                        if rospy.is_shutdown():
+                            break
+                        picked, picked_color = _run_approach_and_pick(
+                            args, gp, gmb, rospy, latest, latest_lock, joints_pub, cmd_pub, debug_pub, state,
+                            wrist_floor_lab, Image, Twist, orb_floor_lab=orb_floor_lab, arena_ctx=nav_ctx["arena_ctx"],
+                            search_timeout=args.pick_search_timeout, drop_zones=drop_ctx,
+                            start_phase=("grab" if trig_src == "wrist" else "search"),
+                            cam_info_ctx=cam_info_ctx, basket_reg=basket_reg, baskets_pub=baskets_pub,
+                            latest_ts=latest_ts, tf_edges=tf_edges, tf_lock=tf_lock,
                         )
-                        if do_return and args.delivery_mode == "basket" and basket_reg is not None and do_drop and picked_color in gp.BASKET_ID_MAP:
-                            delivered = _deliver_to_basket(
-                                args, gp, gmb, rospy, cv2, client, plan_srv, MoveBaseGoal, GoalStatus, PoseStamped, Image, Twist,
-                                picked_color, points, yaws, nav_ctx, joints_pub, cmd_pub, debug_pub,
-                                latest, latest_lock, state, scan_time, tf_edges, tf_lock,
-                                cam_info_ctx, basket_reg, baskets_pub, latest_ts=latest_ts,
+                        print("[PATROL-PICK] Pick result=%s color=%s" % (picked, picked_color), flush=True)
+                        post_cooldown = 2.5
+                        if picked:
+                            do_return, do_drop, do_continue = resolve_post_pick(
+                                args.command, args.return_after_pick, args.no_return_after_pick,
+                                args.no_drop, args.continue_after_pick, args.stop_after_pick,
                             )
-                            if not delivered:
-                                print("[PATROL-PICK] WARNING: Could not complete basket delivery; stopping safely holding %s garment." % picked_color, flush=True)
-                                return
-                            post_cooldown = 3.5
-                        elif do_return:
-                            hx_t, hy_t, hyaw_t = nav_ctx["home_x"], nav_ctx["home_y"], nav_ctx["home_yaw"]
-                            print("[PATROL-PICK] Returning to home (%.2f, %.2f, %.2f) carrying garment..." % (hx_t, hy_t, hyaw_t), flush=True)
-                            ok_home = _move_to_pose(
-                                client, MoveBaseGoal, GoalStatus, rospy, hx_t, hy_t, hyaw_t,
-                                max(args.timeout, 45.0), scan_time,
-                                on_tick=lambda: transit_tick("return", "returning garment to (%.1f,%.1f)" % (hx_t, hy_t)),
-                            )
-                            tf_home = _lookup_tf_blocking(tf_edges, tf_lock, rospy, timeout_s=2.0)
-                            dist_home = math.hypot(tf_home[0] - hx_t, tf_home[1] - hy_t) if tf_home is not None else 999.0
-                            if (not ok_home) and dist_home > 0.55 and not rospy.is_shutdown():
-                                print("[PATROL-PICK] Retrying return to home (dist=%.2fm)..." % dist_home, flush=True)
+                            if do_return and args.delivery_mode == "basket" and basket_reg is not None and do_drop and picked_color in gp.BASKET_ID_MAP:
+                                delivered = _deliver_to_basket(
+                                    args, gp, gmb, rospy, cv2, client, plan_srv, MoveBaseGoal, GoalStatus, PoseStamped, Image, Twist,
+                                    picked_color, points, yaws, nav_ctx, joints_pub, cmd_pub, debug_pub,
+                                    latest, latest_lock, state, scan_time, tf_edges, tf_lock,
+                                    cam_info_ctx, basket_reg, baskets_pub, latest_ts=latest_ts,
+                                )
+                                if not delivered:
+                                    print("[PATROL-PICK] WARNING: Could not complete basket delivery; stopping safely holding %s garment." % picked_color, flush=True)
+                                    return
+                                failed_pick_pose[0] = None
+                                post_cooldown = 0.5
+                            elif do_return:
+                                hx_t, hy_t, hyaw_t = nav_ctx["home_x"], nav_ctx["home_y"], nav_ctx["home_yaw"]
+                                print("[PATROL-PICK] Returning to home (%.2f, %.2f, %.2f) carrying garment..." % (hx_t, hy_t, hyaw_t), flush=True)
                                 ok_home = _move_to_pose(
                                     client, MoveBaseGoal, GoalStatus, rospy, hx_t, hy_t, hyaw_t,
-                                    30.0, scan_time,
-                                    on_tick=lambda: transit_tick("return", "retrying return home"),
+                                    max(args.timeout, 45.0), scan_time,
+                                    on_tick=lambda: transit_tick("return", "returning garment to (%.1f,%.1f)" % (hx_t, hy_t)),
                                 )
                                 tf_home = _lookup_tf_blocking(tf_edges, tf_lock, rospy, timeout_s=2.0)
                                 dist_home = math.hypot(tf_home[0] - hx_t, tf_home[1] - hy_t) if tf_home is not None else 999.0
-                            if do_drop:
-                                if ok_home or dist_home <= 0.55:
-                                    transit_tick("drop", "dropping garment at home")
-                                    grip_pulse = gp.clamp(args.grip, gp.GRIPPER_MIN, gp.GRIPPER_MAX)
-                                    gp.execute_drop_sequence(
-                                        rospy, joints_pub, gp.DROP_POSES[args.drop_preset],
-                                        grip_pulse, 2, return_pose=gmb.POSE_OBSERVE_WRIST,
+                                if (not ok_home) and dist_home > 0.55 and not rospy.is_shutdown():
+                                    print("[PATROL-PICK] Retrying return to home (dist=%.2fm)..." % dist_home, flush=True)
+                                    ok_home = _move_to_pose(
+                                        client, MoveBaseGoal, GoalStatus, rospy, hx_t, hy_t, hyaw_t,
+                                        30.0, scan_time,
+                                        on_tick=lambda: transit_tick("return", "retrying return home"),
                                     )
-                                    if tf_home is not None:
-                                        hyaw = tf_to_yaw(tf_home)
-                                        drop_exclusions.append((tf_home[0] + 0.35 * math.cos(hyaw), tf_home[1] + 0.35 * math.sin(hyaw)))
+                                    tf_home = _lookup_tf_blocking(tf_edges, tf_lock, rospy, timeout_s=2.0)
+                                    dist_home = math.hypot(tf_home[0] - hx_t, tf_home[1] - hy_t) if tf_home is not None else 999.0
+                                if do_drop:
+                                    if ok_home or dist_home <= 0.55:
+                                        transit_tick("drop", "dropping garment at home")
+                                        grip_pulse = gp.clamp(args.grip, gp.GRIPPER_MIN, gp.GRIPPER_MAX)
+                                        gp.execute_drop_sequence(
+                                            rospy, joints_pub, gp.DROP_POSES[args.drop_preset],
+                                            grip_pulse, 2, return_pose=gmb.POSE_OBSERVE_WRIST,
+                                        )
+                                        if tf_home is not None:
+                                            hyaw = tf_to_yaw(tf_home)
+                                            drop_exclusions.append((tf_home[0] + 0.35 * math.cos(hyaw), tf_home[1] + 0.35 * math.sin(hyaw)))
+                                        else:
+                                            drop_exclusions.append((hx_t + 0.35 * math.cos(hyaw_t), hy_t + 0.35 * math.sin(hyaw_t)))
+                                        # Guarded short reverse so the robot backs clear of the dropped garment before resuming patrol
+                                        if state.get("back_min_m", 99.0) >= 0.30 and not args.no_drive_pick:
+                                            rev_t0 = time.monotonic()
+                                            while (time.monotonic() - rev_t0) < 2.0 and not rospy.is_shutdown():
+                                                if state.get("back_min_m", 99.0) < 0.30:
+                                                    break
+                                                rev_tw = Twist()
+                                                rev_tw.linear.x = -0.10
+                                                cmd_pub.publish(rev_tw)
+                                                time.sleep(0.05)
+                                            for _ in range(5):
+                                                cmd_pub.publish(Twist())
+                                                time.sleep(0.02)
+                                        gp.send_arm_pose(joints_pub, gmb.J1_CENTER, gmb.POSE_OBSERVE_WRIST, gmb.GRIPPER_MIN, 1)
+                                        time.sleep(1.1)
+                                        failed_pick_pose[0] = None
+                                        post_cooldown = 0.5
+                                        print("[PATROL-PICK] Dropped garment; exclusions=%d. Resuming patrol (vision active in %.1fs)..." % (len(drop_exclusions), post_cooldown), flush=True)
                                     else:
-                                        drop_exclusions.append((hx_t + 0.35 * math.cos(hyaw_t), hy_t + 0.35 * math.sin(hyaw_t)))
-                                    # Guarded short reverse so the robot backs clear of the dropped garment before resuming patrol
-                                    if state.get("back_min_m", 99.0) >= 0.30 and not args.no_drive_pick:
-                                        rev_t0 = time.monotonic()
-                                        while (time.monotonic() - rev_t0) < 2.0 and not rospy.is_shutdown():
-                                            if state.get("back_min_m", 99.0) < 0.30:
-                                                break
-                                            rev_tw = Twist()
-                                            rev_tw.linear.x = -0.10
-                                            cmd_pub.publish(rev_tw)
-                                            time.sleep(0.05)
-                                        for _ in range(5):
-                                            cmd_pub.publish(Twist())
-                                            time.sleep(0.02)
-                                    gp.send_arm_pose(joints_pub, gmb.J1_CENTER, gmb.POSE_OBSERVE_WRIST, gmb.GRIPPER_MIN, 1)
-                                    time.sleep(1.1)
-                                    post_cooldown = 3.5
-                                    print("[PATROL-PICK] Dropped garment; exclusions=%d. Resuming patrol (vision active in %.1fs)..." % (len(drop_exclusions), post_cooldown), flush=True)
-                                else:
-                                    print("[PATROL-PICK] WARNING: Still %.2fm from home; stopping safely holding garment (never resuming patrol with raised arm)." % dist_home, flush=True)
-                                    return
-                        if not do_continue:
-                            return
-                    else:
-                        print("[PATROL-PICK] Resetting observe pose and resuming patrol...", flush=True)
-                        gp.send_arm_pose(joints_pub, gmb.J1_CENTER, gmb.POSE_OBSERVE_WRIST, gmb.GRIPPER_MIN, 2)
-                        time.sleep(2.2)
+                                        print("[PATROL-PICK] WARNING: Still %.2fm from home; stopping safely holding garment (never resuming patrol with raised arm)." % dist_home, flush=True)
+                                        return
+                            if not do_continue:
+                                return
+                            next_src = post_drop_360_scan()
+                            if next_src is not None:
+                                trig_src = next_src
+                                print("[PATROL-PICK] Post-drop 360 scan spotted garment (%s)! Approaching..." % trig_src, flush=True)
+                                continue
+                        else:
+                            print("[PATROL-PICK] Resetting observe pose and resuming patrol...", flush=True)
+                            with tf_lock:
+                                tf_fail = _resolve_tf_chain(tf_edges, "map", "base_footprint")
+                            failed_pick_pose[0] = (tf_fail[0], tf_fail[1]) if tf_fail is not None else None
+                            post_cooldown = 2.0
+                            gp.send_arm_pose(joints_pub, gmb.J1_CENTER, gmb.POSE_OBSERVE_WRIST, gmb.GRIPPER_MIN, 2)
+                            time.sleep(2.2)
+                        break
                     refresh_arena_from_live_map()
                     gate.reset()
                     cooldown_until[0] = time.monotonic() + post_cooldown
@@ -2018,6 +2335,15 @@ def self_check():
             reg.update_from_detections([{"id": 0, "x_base": 1.0, "y_base": 0.0, "dist_z": dz, "marker_yaw": my}], 0.0, 0.0, math.pi / 2, now_ts=t, frame_token=t)
         stg = reg.compute_staging_pose(0, None, 0.0, 0.0, 0.05, 0.0, 0.0)
         assert abs(stg[0] - want[0]) < 0.01 and abs(stg[1] - want[1]) < 0.01, (my, dz, stg)
+
+    # Full-360 peek yaw schedule: uniform without hint, aims toward rel_yaw first when > 15 deg
+    steps_0 = build_peek_yaw_steps(rel_yaw=None, step_deg=32.0)
+    assert sum(abs(s) for s in steps_0) >= 2.0 * math.pi - 1e-6 and all(s > 0.0 for s in steps_0), steps_0
+    steps_r = build_peek_yaw_steps(rel_yaw=-1.2, step_deg=32.0)
+    assert abs(steps_r[0] + 1.2) < 1e-6 and sum(abs(s) for s in steps_r[1:]) >= 2.0 * math.pi - 1e-6, steps_r
+    assert compute_search_lost_cmd(0.2, 0.2) == (0.0, 0.0, False, "lost pause")
+    assert compute_search_lost_cmd(1.2, 0.2)[0] > 0.0 and compute_search_lost_cmd(1.2, 0.2)[1] > 0.0
+    assert compute_search_lost_cmd(7.6, 0.2)[2] is True
 
     # Validate XML files and YAML config syntax
     for rel in ("package.xml", "launch/slam_patrol.launch", "launch/explore_only.launch", "launch/explore_and_pick.launch", "launch/patrol_and_pick.launch"):
@@ -2134,9 +2460,9 @@ def _calibrate_floor_labs(args, gp, latest, latest_lock):
             w_m = latest.get(gp.WRIST)
         return None if w_m is None else gp.ros_image_to_bgr(w_m)
     if args.wrist_exposure == "auto":
-        gp.autotune_wrist_exposure(_get_wrist_bgr)
+        args._locked_wrist_exp = gp.autotune_wrist_exposure(_get_wrist_bgr)
     else:
-        gp.lock_wrist_exposure(args.wrist_exposure)  # auto exposure would invalidate the frozen wrist floor LAB below
+        args._locked_wrist_exp = gp.lock_wrist_exposure(args.wrist_exposure)  # auto exposure would invalidate the frozen wrist floor LAB below
     samples = []
     orb_samples = []
     cal_mask = None
@@ -2165,19 +2491,22 @@ def _calibrate_floor_labs(args, gp, latest, latest_lock):
     return wrist_floor_lab, orb_floor_lab
 
 
-def _update_orb_front_min(latest, latest_lock, gp, state):
-    """Estimate nearest forward obstacle from Orbbec center depth (cautious 0.25m in Astra blind zone)."""
+def _update_orb_front_min(latest, latest_lock, gp, state, lidar_front_m=None):
+    """Estimate nearest forward obstacle from Orbbec center depth (trusts LiDAR in vast open arenas)."""
+    lf = state.get("front_min_m") if lidar_front_m is None else lidar_front_m
     if gp.ORB_DEPTH not in latest:
-        return state.get("orb_front_min_m", 0.30)
+        return state.get("orb_front_min_m", float(lf) if (lf is not None and float(lf) >= 0.85) else 0.30)
     with latest_lock:
         dep_m = latest.get(gp.ORB_DEPTH)
     depth = None if dep_m is None else gp.ros_depth_to_m(dep_m)
     if depth is None or depth.size == 0:
-        return state.get("orb_front_min_m", 0.30)
+        return state.get("orb_front_min_m", float(lf) if (lf is not None and float(lf) >= 0.85) else 0.30)
     roi = depth[120:320, 180:460]
-    valid_d = roi[np.isfinite(roi) & (roi > 0.20) & (roi < 4.5)]
+    valid_d = roi[np.isfinite(roi) & (roi > 0.20) & (roi < 8.0)]
     if valid_d.size >= 0.10 * roi.size:
         orb_front = max(0.15, float(np.percentile(valid_d, 10)) - 0.18)
+    elif lf is not None and float(lf) >= 0.85:
+        orb_front = float(lf)
     else:
         orb_front = 0.25
     state["orb_front_min_m"] = orb_front
@@ -2211,8 +2540,13 @@ def _startup_pullout_and_scan(
         last_vis = 0.0
         try:
             while not rospy.is_shutdown():
-                if (time.monotonic() - scan_time[0]) > 2.0:
+                scan_age = time.monotonic() - scan_time[0]
+                if scan_age > 5.0:
                     raise RuntimeError("LiDAR data stale during startup pull-out")
+                if scan_age > 1.5:
+                    cmd_pub.publish(Twist())
+                    time.sleep(0.05)
+                    continue
                 if direction_sign > 0:
                     cur_orb = _update_orb_front_min(latest, latest_lock, gp, state) if not args.no_pick else 99.0
                     clear_dir = min(state["front_min_m"], cur_orb)
@@ -2262,13 +2596,18 @@ def _startup_pullout_and_scan(
                 cur = _resolve_tf_chain(tf_edges, "map", "base_footprint")
             prev_yaw = tf_to_yaw(cur) if cur is not None else 0.0
             accum = 0.0
-            wz = math.copysign(0.38, target_delta)
+            wz = math.copysign(0.24, target_delta)
             t0 = time.monotonic()
             last_vis = 0.0
             try:
                 while not rospy.is_shutdown():
-                    if (time.monotonic() - scan_time[0]) > 2.0:
+                    scan_age = time.monotonic() - scan_time[0]
+                    if scan_age > 5.0:
                         raise RuntimeError("LiDAR data stale during startup turn")
+                    if scan_age > 1.5:
+                        cmd_pub.publish(Twist())
+                        time.sleep(0.05)
+                        continue
                     if state["all_min_m"] < 0.26:
                         print("[AUTO] Pull-out turn stopped early: obstacle at %.2fm (< 0.26m)" % state["all_min_m"], flush=True)
                         break
@@ -2280,7 +2619,7 @@ def _startup_pullout_and_scan(
                         prev_yaw = cur_yaw
                         if accum >= abs(target_delta):
                             break
-                    if (time.monotonic() - t0) >= abs(target_delta) / 0.38 + 2.0:
+                    if (time.monotonic() - t0) >= abs(target_delta) / 0.24 + 2.0:
                         break
                     tw = Twist()
                     tw.angular.z = wz
@@ -2307,8 +2646,13 @@ def _startup_pullout_and_scan(
         last_vis = 0.0
         try:
             while not rospy.is_shutdown():
-                if (time.monotonic() - scan_time[0]) > 2.0:
+                scan_age = time.monotonic() - scan_time[0]
+                if scan_age > 5.0:
                     raise RuntimeError("LiDAR data stale during initial 360 scan")
+                if scan_age > 1.5:
+                    cmd_pub.publish(Twist())
+                    time.sleep(0.05)
+                    continue
                 if state["all_min_m"] < 0.27:
                     print("[AUTO] Initial 360 scan stopped early: obstacle at %.2fm (< 0.27m)" % state["all_min_m"], flush=True)
                     break
@@ -2320,10 +2664,10 @@ def _startup_pullout_and_scan(
                     prev_yaw = cur_yaw
                     if accum >= 2.0 * math.pi:
                         break
-                if (time.monotonic() - t0) >= 18.5:
+                if (time.monotonic() - t0) >= 28.0:
                     break
                 tw = Twist()
-                tw.angular.z = 0.40
+                tw.angular.z = 0.24
                 cmd_pub.publish(tw)
                 if (time.monotonic() - last_vis) >= 0.25:
                     overlay("scan360", "initial 360 scan")

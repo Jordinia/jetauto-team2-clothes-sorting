@@ -326,12 +326,135 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
         self.assertGreater(gp.compute_basket_strafe_vy(-math.radians(22.0)), 0.0)
         self.assertEqual(gp.compute_basket_strafe_vy(math.radians(5.0)), 0.0)
 
+    def test_wrist_shadow_rejection_and_on_cloth_grasp(self):
+        # Case A (Screenshot 1): white towel with narrow dark cast-shadow strip along bottom edge -> picks white towel
+        floor = np.full((480, 640, 3), (60, 85, 125), np.uint8)
+        frozen_lab = gp.compute_floor_lab(floor, gp.wrist_calibration_mask(480, 640))
+        shadow_scene = floor.copy()
+        cv2.rectangle(shadow_scene, (260, 140), (540, 300), (235, 235, 235), -1)  # white towel
+        cv2.rectangle(shadow_scene, (270, 300), (530, 320), (15, 15, 15), -1)    # 20px cast shadow sliver
+        g_a = gp.find_wrist(shadow_scene, floor_lab=frozen_lab)
+        self.assertIsNotNone(g_a)
+        self.assertEqual(g_a["color"], "light")
+        self.assertLess(g_a["cy"], 300.0)
+
+        # Case B (Screenshot 2): L-shaped lavender cloth with richer wood-grain patch in its concave pocket
+        wood_floor = np.full((480, 640, 3), (72, 108, 150), np.uint8)  # glare-warm wood baseline
+        wood_lab = gp.compute_floor_lab(wood_floor, gp.wrist_calibration_mask(480, 640))
+        l_scene = wood_floor.copy()
+        # Darker/richer brown wood patch (same warm-brown hue, L~84) inside concave pocket
+        cv2.rectangle(l_scene, (220, 240), (350, 380), (18, 66, 122), -1)
+        # L-shaped lavender cloth: top horizontal arm + right vertical arm (concavity at 290..350, 230..360)
+        cv2.rectangle(l_scene, (290, 140), (580, 230), (210, 175, 195), -1)
+        cv2.rectangle(l_scene, (450, 230), (580, 440), (210, 175, 195), -1)
+        g_b = gp.find_wrist(l_scene, floor_lab=wood_lab)
+        self.assertIsNotNone(g_b)
+        px = l_scene[int(round(g_b["cy"])), int(round(g_b["cx"]))]
+        # Grasp point must land strictly on lavender cloth (B>180), not on wood floor/pocket
+        self.assertGreater(int(px[0]), 180, (g_b, px))
+
+        # Case C: saturated red shirt on wood floor is NOT filtered out by same_wood_hue
+        red_scene = wood_floor.copy()
+        cv2.rectangle(red_scene, (220, 180), (460, 410), (30, 35, 195), -1)
+        g_red = gp.find_wrist(red_scene, floor_lab=wood_lab)
+        self.assertIsNotNone(g_red)
+        self.assertEqual(g_red["color"], "dark")
+
+        # Case D: glossy wood-floor glare (L~158, smooth gradient into wood) touching a black sock -> picks black sock
+        glare_scene = floor.copy().astype(np.float32)
+        cv2.ellipse(glare_scene, (360, 225), (90, 40), 0, 0, 360, (148, 152, 162), -1)
+        glare_scene = cv2.GaussianBlur(glare_scene, (45, 45), 14.0).astype(np.uint8)
+        cv2.ellipse(glare_scene, (330, 300), (140, 48), -8, 0, 360, (15, 15, 15), -1)
+        g_sock = gp.find_wrist(glare_scene, floor_lab=frozen_lab)
+        self.assertIsNotNone(g_sock)
+        self.assertEqual(g_sock["color"], "dark")
+        self.assertGreater(g_sock["cy"], 250.0)
+
+    def test_pre_pick_local_floor_exposure_and_color_check(self):
+        # 1. Pure illumination-invariant classifier across indoor + outdoor grey/white tile floors
+        self.assertEqual(gp.classify_garment_light_dark(135.0, 6.0, 75.0), "light")   # shaded off-white
+        self.assertEqual(gp.classify_garment_light_dark(145.0, 26.0, 140.0), "light") # lavender towel
+        self.assertEqual(gp.classify_garment_light_dark(95.0, 35.0, 105.0), "light")  # yellow/gold towel in shade
+        self.assertEqual(gp.classify_garment_light_dark(12.0, 4.0, 120.0), "dark")    # black sock
+        self.assertEqual(gp.classify_garment_light_dark(33.0, 14.0, 105.0), "dark")   # dark navy cap
+        self.assertEqual(gp.classify_garment_light_dark(65.0, 45.0, 105.0), "dark")   # dark red shirt
+
+        # 1b. Smooth Orbbec approach: deadband <= 4 deg, gentle forward 4-16 deg, capped turn > 16 deg, flip damping
+        self.assertEqual(gp.compute_orbbec_approach_cmd(math.radians(3.0)), (gp.DRIVE_SPEED, 0.0))
+        vx_g, wz_g = gp.compute_orbbec_approach_cmd(math.radians(10.0), prev_bearing=math.radians(12.0))
+        self.assertEqual(vx_g, gp.DRIVE_SPEED)
+        self.assertLessEqual(abs(wz_g), 0.22)
+        vx_t, wz_t = gp.compute_orbbec_approach_cmd(math.radians(-23.0))
+        self.assertEqual(vx_t, 0.0)
+        self.assertLessEqual(abs(wz_t), 0.28)
+        _, wz_flip = gp.compute_orbbec_approach_cmd(math.radians(10.0), prev_bearing=math.radians(-10.0))
+        self.assertLess(abs(wz_flip), abs(wz_g))
+
+        # 2. Shaded corner: off-white towel mislabeled "dark" before exposure boost -> re-verified as "light" and exp restored
+        cur_exp = [90]
+        exp_hist = []
+
+        def render_shaded():
+            gain = cur_exp[0] / 90.0
+            f_val = int(round(max(20.0, min(250.0, 58.0 * (gain ** 0.5)))))
+            t_val = int(round(max(20.0, min(252.0, 118.0 * (gain ** 0.5)))))
+            img = np.full((480, 640, 3), (f_val, f_val, f_val), dtype=np.uint8)
+            cv2.rectangle(img, (210, 180), (430, 360), (t_val, t_val, t_val), -1)
+            return img
+
+        gw_shaded = {"cx": 320.0, "cy": 270.0, "box": (210, 180, 220, 180), "color": "dark"}
+        with mock.patch.object(gp.time, "sleep", lambda _s: None):
+            out_light = gp.verify_garment_color_pre_pick(
+                render_shaded(), gw_shaded, current_exp=90,
+                get_bgr=render_shaded, set_exposure_fn=lambda v: (exp_hist.append(int(v)), cur_exp.__setitem__(0, int(v))),
+            )
+        self.assertEqual(out_light, "light")
+        self.assertGreater(max(exp_hist), 90)
+        self.assertEqual(cur_exp[0], 90)  # original patrol exposure restored
+
+        # 2b. Lavender towel with dark L=12 cast-shadow sliver along bottom edge -> shadow excluded -> verified "light"
+        lav_img = np.full((480, 640, 3), (132, 130, 135), dtype=np.uint8)
+        cv2.rectangle(lav_img, (200, 170), (440, 310), (195, 165, 185), -1)  # lavender cloth (L > 165)
+        cv2.rectangle(lav_img, (200, 310), (440, 350), (12, 12, 12), -1)     # dark underside shadow sliver
+        gw_lav = {"cx": 320.0, "cy": 240.0, "box": (200, 170, 240, 180), "color": "dark"}
+        out_lav = gp.verify_garment_color_pre_pick(
+            lav_img, gw_lav, current_exp=90, get_bgr=lambda: lav_img, set_exposure_fn=lambda _v: None,
+        )
+        self.assertEqual(out_lav, "light")
+
+        # 3. Normal-lit corner (floor L~138) skips exposure adjustment (set_exposure_fn not called)
+        norm_calls = []
+        norm_img = np.full((480, 640, 3), (130, 130, 130), dtype=np.uint8)
+        cv2.rectangle(norm_img, (210, 180), (430, 360), (20, 20, 20), -1)
+        gw_dark = {"cx": 320.0, "cy": 270.0, "box": (210, 180, 220, 180), "color": "dark"}
+        out_dark = gp.verify_garment_color_pre_pick(
+            norm_img, gw_dark, current_exp=90,
+            get_bgr=lambda: norm_img, set_exposure_fn=lambda v: norm_calls.append(v),
+        )
+        self.assertEqual(out_dark, "dark")
+        self.assertEqual(norm_calls, [])
+
     def test_pullout_home_selection_wrist_gate_and_defaults(self):
         self.assertEqual(tm.choose_pullout_action(0.80, 0.25, 0.25, 0.0, 0.45), ("forward", 0.45))
         self.assertEqual(tm.choose_pullout_action(0.24, 0.90, 0.24, 1.4, 0.45), ("reverse", 0.45))
         self.assertEqual(tm.choose_pullout_action(0.32, 0.34, 0.32, -1.5, 0.45), ("turn_then_forward", -1.5))
         self.assertEqual(tm.choose_pullout_action(0.28, 0.18, 0.18, 0.0, 0.45), ("forward", 0.15))
         self.assertEqual(tm.choose_pullout_action(0.18, 0.19, 0.18, 0.0, 0.45), ("none", 0.0))
+
+        # Sparse Orbbec depth in vast arena must trust LiDAR (>= 0.85m -> forward), only fallback to 0.25m if LiDAR is close
+        import threading
+        gp_depth_stub = types.SimpleNamespace(ORB_DEPTH="/depth", ros_depth_to_m=lambda m: m)
+        zero_depth = np.zeros((480, 640), dtype=np.float32)
+        orb_vast = tm._update_orb_front_min(
+            {"/depth": zero_depth}, threading.Lock(), gp_depth_stub, {"front_min_m": 1.89}
+        )
+        self.assertAlmostEqual(orb_vast, 1.89)
+        self.assertEqual(tm.choose_pullout_action(min(1.89, orb_vast), 1.50, 1.16, 0.0, 0.45), ("forward", 0.45))
+        orb_close = tm._update_orb_front_min(
+            {"/depth": zero_depth}, threading.Lock(), gp_depth_stub, {"front_min_m": 0.45}
+        )
+        self.assertAlmostEqual(orb_close, 0.25)
+        self.assertEqual(tm.choose_pullout_action(min(0.45, orb_close), 1.50, 0.25, 0.0, 0.45), ("reverse", 0.45))
 
         grid = np.zeros((30, 30), dtype=np.int8)
         grid[0, :] = 100
@@ -1026,6 +1149,42 @@ class TestMissionHelpersAndAutoLifecycle(unittest.TestCase):
         self.assertGreaterEqual(len(client7.goals), 2)
         self.assertGreaterEqual(client7.cancelled, 1)
         self.assertAlmostEqual(reg7.get(0)["y"], 0.8, places=2)
+
+    def test_wrist_fine_pulse_and_peek_steps(self):
+        # Settled inside stop box -> no pulse
+        self.assertEqual(gp.compute_wrist_fine_pulse(10.0, -10.0, 28, 22), (False, 0.0, 0.0))
+        # Coarse zone outside fine box -> continuous approach (no pulse)
+        self.assertEqual(gp.compute_wrist_fine_pulse(120.0, 0.0, 28, 22), (False, 0.0, 0.0))
+        # Fine zone -> monotonic pulse_s, scaled down by flip_scale damping
+        u_small, p_small, s_small = gp.compute_wrist_fine_pulse(32.0, 0.0, 28, 22, flip_scale=1.0)
+        u_large, p_large, s_large = gp.compute_wrist_fine_pulse(70.0, 0.0, 28, 22, flip_scale=1.0)
+        u_damp, p_damp, _ = gp.compute_wrist_fine_pulse(70.0, 0.0, 28, 22, flip_scale=0.6)
+        self.assertTrue(u_small and u_large and u_damp)
+        self.assertGreater(s_small, 0.0)
+        self.assertEqual(s_small, s_large)
+        self.assertGreater(p_large, p_small)
+        self.assertLess(p_damp, p_large)
+
+        # Peek yaw steps cover >= 360 deg and aim toward rel_yaw first when > 15 deg
+        no_hint = tm.build_peek_yaw_steps(rel_yaw=None, step_deg=32.0)
+        self.assertGreaterEqual(sum(abs(x) for x in no_hint), 2.0 * math.pi - 1e-6)
+        hinted = tm.build_peek_yaw_steps(rel_yaw=1.4, step_deg=32.0)
+        self.assertAlmostEqual(hinted[0], 1.4, places=6)
+        self.assertGreaterEqual(sum(abs(x) for x in hinted[1:]), 2.0 * math.pi - 1e-6)
+
+        # Lost-garment recovery: pause -> forward creep w/ bearing steer -> peek1 -> opposite peek2 -> timeout
+        self.assertEqual(tm.compute_search_lost_cmd(0.2, 0.25), (0.0, 0.0, False, "lost pause"))
+        vx_c, wz_c, g_c, _ = tm.compute_search_lost_cmd(1.2, 0.25, front_clear=True, all_clear=True)
+        self.assertGreater(vx_c, 0.0)
+        self.assertGreater(wz_c, 0.0)
+        self.assertFalse(g_c)
+        self.assertEqual(tm.compute_search_lost_cmd(1.2, 0.25, front_clear=False)[0], 0.0)
+        _, wz_p1, _, _ = tm.compute_search_lost_cmd(3.0, -0.25, front_clear=True, all_clear=True)
+        _, wz_p2, _, _ = tm.compute_search_lost_cmd(5.0, -0.25, front_clear=True, all_clear=True)
+        self.assertLess(wz_p1, 0.0)
+        self.assertGreater(wz_p2, 0.0)
+        self.assertEqual(tm.compute_search_lost_cmd(3.0, -0.25, all_clear=False)[1], 0.0)
+        self.assertTrue(tm.compute_search_lost_cmd(7.6, 0.0)[2])
 
     def test_tf_math_and_launch_files(self):
         tm.self_check()

@@ -11,24 +11,24 @@ recovery_behaviors:
 global_costmap:
   footprint: [[-0.18, -0.14], [-0.18, 0.14], [0.18, 0.14], [0.18, -0.14]]
   inflation_layer:
-    inflation_radius: 0.30
+    inflation_radius: 0.22
 
 local_costmap:
   footprint: [[-0.18, -0.14], [-0.18, 0.14], [0.18, 0.14], [0.18, -0.14]]
   inflation_layer:
-    inflation_radius: 0.30
+    inflation_radius: 0.22
 
 TebLocalPlannerROS:
   footprint_model:
     type: "polygon"
     vertices: [[-0.18, -0.14], [-0.18, 0.14], [0.18, 0.14], [0.18, -0.14]]
-  min_obstacle_dist: 0.14
-  inflation_dist: 0.25
+  min_obstacle_dist: 0.08
+  inflation_dist: 0.18
   costmap_obstacles_behind_robot_dist: 0.6
   obstacle_poses_affected: 10
-  max_vel_x: 0.16
-  max_vel_x_backwards: 0.06
-  max_vel_theta: 0.30
+  max_vel_x: 0.24
+  max_vel_x_backwards: 0.08
+  max_vel_theta: 0.22
   weight_kinematics_forward_drive: 25.0
   weight_viapoint: 5.0
   xy_goal_tolerance: 0.15
